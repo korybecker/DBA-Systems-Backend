@@ -2,27 +2,36 @@
 backend/scripts/phase5f_rehearsal_migrate.py
 
 Migration-only rehearsal runner for an isolated restored production copy
-(Phase 5F.1B.7). It reuses the canonical repository migration implementation
-(`db.connection.init_database`) without starting the FastAPI application,
-seeding QA/demo data, running SMS backfills, or starting background workers.
+(Phase 5F.1B.7 safety correction). It reuses the canonical repository migration
+implementation (`db.connection.init_database`) without starting the FastAPI
+application, seeding QA/demo data, running SMS backfills, or starting workers.
 
 Safety contract:
 - Only loopback PostgreSQL hosts, a non-development port, an explicit
   `*_rehearsal_test` database name, `APP_ENV=test`, and `DB_SSL=disable` are
   accepted. Production hosts/credentials are refused before any connection.
-- The environment file must be separate from `.env` and `.env.test`; only
-  APP_ENV/DATABASE_URL/DB_SSL are read from it. Plain `.env` is never loaded
-  (an empty DOTENV_FILE is forced before importing database modules).
-- Provider credentials are scrubbed from the process environment and the
-  optional reconciliation-audit subprocess receives a minimal safe environment.
-- Reports contain target metadata, migration heads, timings, object counts and
-  validation results only; credentials and customer rows are never emitted.
+- The environment file must be a `.env.rehearsal[.suffix]` file separate from
+  `.env`/.env.test; plain `.env` is never loaded.
+- Local Docker context, rehearsal container identity, internal network, volume,
+  proxy loopback port, and target database are verified before migration.
+- Output paths must be explicit, outside Git/workspace and cloud-sync roots,
+  and are created with restricted permissions. Production-copy runs require an
+  explicit operator attestation that the Docker Desktop/WSL backing storage is
+  encrypted.
+- Errors are reduced to safe structured diagnostics (exception type/category,
+  PostgreSQL SQLSTATE and schema identifiers only) without raw database
+  messages, row values, SQL parameters, credentials, or subprocess stderr.
+- Reports include aggregate counts/identities only; individual customer rows
+  are never emitted. Material table row counts are captured before/after
+  migration to verify preservation while accounting for known migration data
+  statements and canonical system-list seeding.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -41,17 +50,27 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 DEFAULT_ENV_FILE = BACKEND_DIR / ".env.rehearsal"
-DEFAULT_OUTPUT_DIR = BACKEND_DIR.parent / "outputs" / "phase5f_rehearsal"
 AUDIT_SCRIPT = BACKEND_DIR / "scripts" / "phase5f_reconciliation_audit.py"
 REQUIRED_FINAL_HEAD = 123
 REPORT_FILENAME = "migration_rehearsal_report.json"
+PRODUCTION_COPY_DATABASE = "prod_rehearsal_test"
+
+DOCKER_DB_CONTAINER = "dba_prod_rehearsal_test"
+DOCKER_PROXY_CONTAINER = "dba_prod_rehearsal_test_proxy"
+DOCKER_NETWORK = "dba_prod_rehearsal_test_net"
+DOCKER_EDGE_NETWORK = "dba_prod_rehearsal_test_edge_net"
+DOCKER_VOLUME = "dba_prod_rehearsal_test_pgdata"
 
 REHEARSAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 REHEARSAL_DB_NAME_RE = re.compile(r"^[a-z0-9_]+_rehearsal_test$")
-EXCLUDED_ENV_FILE_NAMES = frozenset({".env", ".env.test", ".env.test.example"})
+REHEARSAL_ENV_NAME_RE = re.compile(r"^\.env\.rehearsal(?:\.[a-z0-9_-]+)?$", re.IGNORECASE)
 ALLOWED_ENV_KEYS = ("APP_ENV", "DATABASE_URL", "DB_SSL")
 SSL_DISABLED_VALUES = frozenset({"disable", "false", "0", "off"})
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,63}$")
+SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+CLOUD_SYNC_PATH_MARKERS = ("onedrive", "dropbox", "google drive", "googledrive", "iclouddrive")
+CLOUD_SYNC_ENV_ROOTS = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
 SCRUBBED_ENV_PREFIXES = (
     "TWILIO_",
     "RESEND_",
@@ -82,12 +101,114 @@ def _truthy(value: Any) -> bool:
     return str(value or "").strip().lower() in TRUTHY_VALUES
 
 
+def _redact_credentials(text: str) -> str:
+    return re.sub(
+        r"(?i)(postgres(?:ql)?://)([^/@\s]+)@",
+        r"\1***@",
+        str(text),
+    )
+
+
+def _sqlstate_reason(sqlstate: str | None) -> str:
+    code = str(sqlstate or "").strip().upper()
+    if not SQLSTATE_RE.match(code):
+        return "database_error"
+    if code.startswith("23"):
+        return "integrity_constraint_violation"
+    if code.startswith("22"):
+        return "data_exception"
+    if code.startswith("42"):
+        return "schema_or_access_error"
+    if code.startswith("40"):
+        return "transaction_rollback"
+    if code.startswith("53"):
+        return "insufficient_resources"
+    if code.startswith("57"):
+        return "operator_intervention_or_shutdown"
+    if code.startswith("58"):
+        return "system_error"
+    if code.startswith("08"):
+        return "connection_exception"
+    return "database_error"
+
+
+def sanitize_postgres_diagnostic(
+    *,
+    exception_type: str,
+    sqlstate: str | None = None,
+    schema_name: str | None = None,
+    table_name: str | None = None,
+    column_name: str | None = None,
+    constraint_name: str | None = None,
+) -> dict[str, Any]:
+    """Return only safe schema metadata and a generic reason for DB errors."""
+    safe_type = exception_type if SAFE_IDENT_RE.match(exception_type) else "PostgresError"
+    code = str(sqlstate or "").strip().upper()
+    safe: dict[str, Any] = {
+        "type": safe_type,
+        "category": "postgres_error",
+        "sqlstate": code if SQLSTATE_RE.match(code) else "unknown",
+        "reason": _sqlstate_reason(code),
+    }
+    for field, value in (
+        ("schema_name", schema_name),
+        ("table_name", table_name),
+        ("column_name", column_name),
+        ("constraint_name", constraint_name),
+    ):
+        text = str(value or "").strip()
+        if text and SAFE_IDENT_RE.match(text):
+            safe[field] = text
+    return safe
+
+
+def _sanitize_error(exc: BaseException) -> dict[str, Any]:
+    """Reduce any failure to safe diagnostic fields without raw content."""
+    if isinstance(exc, RehearsalGuardError):
+        return {
+            "type": "RehearsalGuardError",
+            "category": "rehearsal_guard",
+            "message": _redact_credentials(str(exc))[:500],
+        }
+    if isinstance(exc, asyncpg.PostgresConnectionError):
+        safe_type = type(exc).__name__
+        return {
+            "type": safe_type if SAFE_IDENT_RE.match(safe_type) else "PostgresConnectionError",
+            "category": "postgres_connection_error",
+            "reason": "database_connection_failed",
+        }
+    if isinstance(exc, asyncpg.PostgresError):
+        return sanitize_postgres_diagnostic(
+            exception_type=type(exc).__name__,
+            sqlstate=getattr(exc, "sqlstate", None),
+            schema_name=getattr(exc, "schema_name", None),
+            table_name=getattr(exc, "table_name", None),
+            column_name=getattr(exc, "column_name", None),
+            constraint_name=getattr(exc, "constraint_name", None),
+        )
+    if isinstance(exc, (OSError, TimeoutError)):
+        safe_type = type(exc).__name__
+        return {
+            "type": safe_type if SAFE_IDENT_RE.match(safe_type) else "OSError",
+            "category": "io_error",
+            "reason": "filesystem_or_network_operation_failed",
+        }
+    safe_type = type(exc).__name__
+    return {
+        "type": safe_type if SAFE_IDENT_RE.match(safe_type) else "Exception",
+        "category": "operation_error",
+        "reason": "operation_failed",
+    }
+
+
 def load_rehearsal_env(path: Path) -> dict[str, str]:
-    """Read only rehearsal-safe keys from an isolated env file."""
+    """Read only rehearsal-safe keys from an isolated rehearsal env file."""
     resolved = path.expanduser().resolve()
-    if resolved.name.lower() in EXCLUDED_ENV_FILE_NAMES:
+    if not REHEARSAL_ENV_NAME_RE.match(resolved.name):
         raise RehearsalGuardError(
-            "Rehearsal env file must be separate from production .env and QA .env.test."
+            "Rehearsal env file must be named .env.rehearsal (or "
+            ".env.rehearsal.<suffix>) and separate from production .env and "
+            "QA .env.test; refusing unrelated configuration files."
         )
     if not resolved.is_file():
         raise RehearsalGuardError(
@@ -168,6 +289,245 @@ def validate_rehearsal_environment(env: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _path_inside(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_output_directory(path: Path, *, production_copy: bool) -> Path:
+    """Require an explicit external, non-synced, restricted output directory."""
+    resolved = path.expanduser().resolve()
+    if resolved.exists() and not resolved.is_dir():
+        raise RehearsalGuardError("Output path exists and is not a directory.")
+    if _path_inside(resolved, BACKEND_DIR):
+        raise RehearsalGuardError(
+            "Refusing output inside the backend repository; choose an explicit "
+            "external restricted path outside Git and cloud-synced folders."
+        )
+    if production_copy and _path_inside(resolved, BACKEND_DIR.parent):
+        raise RehearsalGuardError(
+            "Production-copy outputs must be outside the workspace entirely; choose "
+            "an explicit external restricted path on an encrypted local volume."
+        )
+    for ancestor in (resolved, *resolved.parents):
+        if (ancestor / ".git").exists():
+            raise RehearsalGuardError(
+                "Refusing output inside a Git repository; choose an explicit "
+                "external path outside version control."
+            )
+    lowered_parts = [part.lower() for part in resolved.parts]
+    if any(
+        marker in part
+        for part in lowered_parts
+        for marker in CLOUD_SYNC_PATH_MARKERS
+    ):
+        raise RehearsalGuardError(
+            "Refusing output inside a cloud-synchronized folder; choose an explicit "
+            "external local encrypted path."
+        )
+    for env_name in CLOUD_SYNC_ENV_ROOTS:
+        root = os.environ.get(env_name)
+        if not root:
+            continue
+        try:
+            root_path = Path(root).expanduser().resolve()
+        except OSError:
+            continue
+        if _path_inside(resolved, root_path):
+            raise RehearsalGuardError(
+                "Refusing output inside a cloud-synchronized folder; choose an "
+                "explicit external local encrypted path."
+            )
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RehearsalGuardError("Could not create output directory.") from exc
+    if os.name == "nt":
+        username = os.environ.get("USERNAME", "").strip()
+        if not username:
+            raise RehearsalGuardError(
+                "Cannot determine Windows user for output directory ACL restriction."
+            )
+        result = subprocess.run(
+            [
+                "icacls",
+                str(resolved),
+                "/inheritance:r",
+                "/grant:r",
+                f"{username}:(OI)(CI)F",
+                "SYSTEM:(OI)(CI)F",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RehearsalGuardError(
+                "Failed to restrict NTFS permissions on output directory."
+            )
+    else:
+        try:
+            resolved.chmod(0o700)
+        except OSError as exc:
+            raise RehearsalGuardError(
+                "Failed to restrict permissions on output directory."
+            ) from exc
+    return resolved
+
+
+def validate_local_docker_endpoint(endpoint: str) -> str:
+    normalized = str(endpoint or "").strip().lower()
+    if normalized.startswith("npipe://") or normalized == "unix:///var/run/docker.sock":
+        return normalized
+    raise RehearsalGuardError(
+        "Docker context is not a local Docker Desktop/Linux socket; refusing to "
+        "verify or modify a remote/unknown Docker host."
+    )
+
+
+def validate_rehearsal_runtime_identity(
+    *,
+    db_info: Mapping[str, Any],
+    proxy_info: Mapping[str, Any],
+    network_info: Mapping[str, Any],
+    target_port: int,
+) -> dict[str, Any]:
+    """Validate parsed Docker inspect objects without raw Docker output."""
+    def _labels(info: Mapping[str, Any]) -> Mapping[str, str]:
+        config = info.get("Config") or {}
+        labels = config.get("Labels") or {}
+        return labels if isinstance(labels, Mapping) else {}
+
+    def _running(info: Mapping[str, Any]) -> bool:
+        state = info.get("State") or {}
+        return isinstance(state, Mapping) and bool(state.get("Running"))
+
+    if not _running(db_info):
+        raise RehearsalGuardError("Rehearsal database container is not running.")
+    db_labels = _labels(db_info)
+    if db_labels.get("phase5f.rehearsal") != "true" or db_labels.get("phase5f.rehearsal.role") != "database":
+        raise RehearsalGuardError(
+            "Rehearsal database container identity labels do not match."
+        )
+    db_networks = ((db_info.get("NetworkSettings") or {}).get("Networks") or {})
+    if set(db_networks.keys()) != {DOCKER_NETWORK}:
+        raise RehearsalGuardError(
+            "Rehearsal database container must be attached only to the internal "
+            "rehearsal network."
+        )
+    mounts = db_info.get("Mounts") or []
+    volume_ok = any(
+        isinstance(mount, Mapping)
+        and mount.get("Type") == "volume"
+        and mount.get("Name") == DOCKER_VOLUME
+        and mount.get("Destination") == "/var/lib/postgresql"
+        for mount in mounts
+    )
+    if not volume_ok:
+        raise RehearsalGuardError(
+            "Rehearsal database container is not using the expected dedicated volume."
+        )
+    if network_info.get("Internal") is not True:
+        raise RehearsalGuardError(
+            "Rehearsal database network must be internal-only."
+        )
+
+    if not _running(proxy_info):
+        raise RehearsalGuardError("Rehearsal loopback proxy is not running.")
+    proxy_labels = _labels(proxy_info)
+    if proxy_labels.get("phase5f.rehearsal") != "true" or proxy_labels.get("phase5f.rehearsal.role") != "proxy":
+        raise RehearsalGuardError("Rehearsal proxy container identity labels do not match.")
+    if proxy_labels.get("phase5f.rehearsal.port") != str(int(target_port)):
+        raise RehearsalGuardError("Rehearsal proxy port label does not match target port.")
+    proxy_networks = ((proxy_info.get("NetworkSettings") or {}).get("Networks") or {})
+    if not {DOCKER_NETWORK, DOCKER_EDGE_NETWORK}.issubset(set(proxy_networks.keys())):
+        raise RehearsalGuardError(
+            "Rehearsal proxy must be attached to the edge and internal rehearsal networks."
+        )
+    port_bindings = ((proxy_info.get("HostConfig") or {}).get("PortBindings") or {})
+    bindings = port_bindings.get("5432/tcp") or []
+    loopback_only = bool(bindings) and all(
+        isinstance(binding, Mapping)
+        and binding.get("HostIp") == "127.0.0.1"
+        and str(binding.get("HostPort")) == str(int(target_port))
+        for binding in bindings
+    )
+    if not loopback_only:
+        raise RehearsalGuardError(
+            "Rehearsal proxy must publish only 127.0.0.1 on the expected port."
+        )
+    return {
+        "docker_context": "",
+        "database_container": DOCKER_DB_CONTAINER,
+        "proxy_container": DOCKER_PROXY_CONTAINER,
+        "network": DOCKER_NETWORK,
+        "volume": DOCKER_VOLUME,
+        "target_port_loopback_only": True,
+    }
+
+
+def verify_local_rehearsal_infrastructure(target: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify local Docker context/container/network/volume/proxy identity."""
+    def _docker(args: list[str]) -> str:
+        try:
+            result = subprocess.run(
+                ["docker", *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            raise RehearsalGuardError(
+                "Docker CLI is unavailable for local rehearsal verification."
+            ) from exc
+        if result.returncode != 0:
+            raise RehearsalGuardError(
+                f"Local Docker verification command failed (exit {result.returncode})."
+            )
+        return result.stdout
+
+    docker_host = os.environ.get("DOCKER_HOST", "").strip()
+    if docker_host:
+        validate_local_docker_endpoint(docker_host)
+    context_name = _docker(["context", "show"]).strip()
+    endpoint = _docker(
+        ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]
+    ).strip()
+    validate_local_docker_endpoint(endpoint)
+    try:
+        db_payload = json.loads(_docker(["inspect", DOCKER_DB_CONTAINER]))
+        proxy_payload = json.loads(_docker(["inspect", DOCKER_PROXY_CONTAINER]))
+        network_payload = json.loads(_docker(["network", "inspect", DOCKER_NETWORK]))
+        if not (
+            isinstance(db_payload, list)
+            and db_payload
+            and isinstance(proxy_payload, list)
+            and proxy_payload
+            and isinstance(network_payload, list)
+            and network_payload
+        ):
+            raise ValueError("unexpected inspect payload")
+        metadata = validate_rehearsal_runtime_identity(
+            db_info=db_payload[0],
+            proxy_info=proxy_payload[0],
+            network_info=network_payload[0],
+            target_port=int(target["port"]),
+        )
+    except RehearsalGuardError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise RehearsalGuardError(
+            "Local rehearsal infrastructure identity could not be verified."
+        ) from exc
+    metadata["docker_context"] = context_name if SAFE_IDENT_RE.match(context_name) else "local"
+    return metadata
+
+
 def expected_migration_versions(migrations_dir: Path | None = None) -> set[int]:
     """Discover canonical migration versions from the repository modules."""
     directory = migrations_dir or (BACKEND_DIR / "db" / "migrations")
@@ -187,17 +547,40 @@ def expected_migration_versions(migrations_dir: Path | None = None) -> set[int]:
     return versions
 
 
+def _load_applied_migration_sql(
+    versions: list[int], migrations_dir: Path | None = None
+) -> dict[int, str]:
+    directory = migrations_dir or (BACKEND_DIR / "db" / "migrations")
+    by_version: dict[int, Path] = {}
+    for path in sorted(directory.glob("*.py")):
+        if path.name.startswith("__"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^MIGRATION_VERSION\s*=\s*(\d+)\s*$", text, re.MULTILINE)
+        if match:
+            by_version[int(match.group(1))] = path
+    result: dict[int, str] = {}
+    for version in sorted(int(item) for item in versions):
+        path = by_version.get(version)
+        if not path:
+            continue
+        sql_text = ""
+        try:
+            spec = importlib.util.spec_from_file_location(
+                f"phase5f_rehearsal_migration_{version}", path
+            )
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                sql_text = "\n".join(str(stmt) for stmt in module.get_migration_sql())
+        except Exception:
+            sql_text = path.read_text(encoding="utf-8", errors="replace")
+        result[version] = sql_text
+    return result
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _sanitize_error(exc: BaseException) -> dict[str, str]:
-    message = re.sub(
-        r"(?i)(postgres(?:ql)?://)([^/@\s]+)@",
-        r"\1***@",
-        str(exc),
-    )
-    return {"type": type(exc).__name__, "message": message[:2000]}
 
 
 def _scrub_environment() -> None:
@@ -252,6 +635,7 @@ async def gather_database_state(dsn: str) -> dict[str, Any]:
     """Read-only metadata snapshot used for before/after rehearsal evidence."""
     conn = await _connect(dsn)
     try:
+        current_database = await conn.fetchval("SELECT current_database()")
         server_version = await conn.fetchval("SHOW server_version")
         has_migrations = bool(
             await conn.fetchval("SELECT to_regclass('public._migrations') IS NOT NULL")
@@ -291,12 +675,43 @@ async def gather_database_state(dsn: str) -> dict[str, Any]:
         extension_rows = await conn.fetch("SELECT extname FROM pg_extension ORDER BY extname")
         versions = [row["version"] for row in migration_rows]
         return {
+            "current_database": str(current_database),
             "server_version": str(server_version),
             "migration_head": max(versions) if versions else None,
             "migrations": migration_rows,
             "schema_objects": {key: int(objects[key]) for key in objects.keys()},
             "extensions": [str(row["extname"]) for row in extension_rows],
         }
+    finally:
+        await conn.close()
+
+
+async def collect_material_counts(dsn: str) -> dict[str, int]:
+    from scripts.phase5f_rehearsal_preservation import collect_material_aggregates
+
+    conn = await _connect(dsn)
+    try:
+        return await collect_material_aggregates(conn)
+    finally:
+        await conn.close()
+
+
+async def collect_system_list_count(dsn: str) -> int:
+    from db.system_lists import SYSTEM_LIST_IDS
+
+    expected_ids = sorted({item[0] for item in SYSTEM_LIST_IDS})
+    conn = await _connect(dsn)
+    try:
+        has_table = bool(
+            await conn.fetchval("SELECT to_regclass('public.campaign_lists') IS NOT NULL")
+        )
+        if not has_table:
+            return 0
+        rows = await conn.fetch(
+            "SELECT id FROM campaign_lists WHERE id = ANY($1::text[])",
+            expected_ids,
+        )
+        return len({str(row["id"]) for row in rows})
     finally:
         await conn.close()
 
@@ -391,6 +806,7 @@ def _run_reconciliation_audit(
         "duration_seconds": duration,
         "output_dir": str(audit_dir),
         "manifest_path": str(manifest_path) if manifest_path.is_file() else None,
+        "raw_output_suppressed": True,
     }
     if manifest_path.is_file():
         try:
@@ -402,15 +818,10 @@ def _run_reconciliation_audit(
             audit["worklist_total"] = (
                 manifest.get("management_review", {}).get("total_items")
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             audit["manifest_parse_error"] = True
     if result.returncode != 0:
-        stderr = re.sub(
-            r"(?i)(postgres(?:ql)?://)([^/@\s]+)@",
-            r"\1***@",
-            (result.stderr or "").strip(),
-        )
-        audit["stderr_tail"] = stderr[-1000:]
+        audit["failure_reason"] = "audit_subprocess_nonzero_exit"
     return audit
 
 
@@ -419,9 +830,21 @@ async def run_rehearsal_migrate(
     env_file: Path,
     output_dir: Path,
     run_audit: bool,
+    confirm_encrypted_storage: bool,
 ) -> tuple[dict[str, Any], Path]:
     values = load_rehearsal_env(env_file)
     target = validate_rehearsal_environment(values)
+    production_copy = target["database"] == PRODUCTION_COPY_DATABASE
+    if production_copy and not confirm_encrypted_storage:
+        raise RehearsalGuardError(
+            "Production-copy rehearsal requires --confirm-encrypted-storage after "
+            "verifying the Docker Desktop/WSL VHDX backing drive is encrypted and "
+            "the output path is external/restricted; see "
+            "docs/PHASE5F_BACKUP_AND_REHEARSAL.md."
+        )
+    resolved_output_dir = validate_output_directory(
+        output_dir, production_copy=production_copy
+    )
     expected_versions = expected_migration_versions()
     expected_head = max(expected_versions)
     if expected_head < REQUIRED_FINAL_HEAD:
@@ -433,10 +856,12 @@ async def run_rehearsal_migrate(
     overall_started = time.monotonic()
     report: dict[str, Any] = {
         "tool": "phase5f_rehearsal_migrate",
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "running",
         "target": target,
         "env_file": str(env_file.expanduser().resolve()),
+        "storage_encryption_confirmed_by_operator": bool(confirm_encrypted_storage),
+        "runtime_verification": None,
         "started_at": started_at,
         "finished_at": None,
         "duration_seconds": None,
@@ -457,6 +882,7 @@ async def run_rehearsal_migrate(
         "schema_objects_after": None,
         "extensions_before": [],
         "extensions_after": [],
+        "preservation": None,
         "validation": None,
         "audit": None,
         "error": None,
@@ -466,13 +892,20 @@ async def run_rehearsal_migrate(
     os.close(fd)
     empty_dotenv = Path(empty_dotenv_name)
     try:
+        report["runtime_verification"] = verify_local_rehearsal_infrastructure(target)
         _apply_runtime_environment(values, empty_dotenv)
         dsn = str(values["DATABASE_URL"])
 
         initial_state = await gather_database_state(dsn)
+        if initial_state.get("current_database") != target["database"]:
+            raise RehearsalGuardError(
+                "Connected database identity does not match the rehearsal target."
+            )
         report["migration"]["initial_head"] = initial_state.get("migration_head")
         report["schema_objects_before"] = initial_state.get("schema_objects")
         report["extensions_before"] = initial_state.get("extensions", [])
+        material_before = await collect_material_counts(dsn)
+        system_lists_before = await collect_system_list_count(dsn)
 
         from db.connection import init_database
 
@@ -509,6 +942,24 @@ async def run_rehearsal_migrate(
         report["migration"]["applied_versions"] = details["applied_versions"]
         report["validation"] = details["validation"]
 
+        material_after = await collect_material_counts(dsn)
+        system_lists_after = await collect_system_list_count(dsn)
+        migration_sql = _load_applied_migration_sql(details["applied_versions"])
+        from scripts.phase5f_rehearsal_preservation import (
+            compare_migration_preservation,
+        )
+
+        preservation = compare_migration_preservation(
+            material_before,
+            material_after,
+            details["applied_versions"],
+            migration_sql,
+            system_lists_before=system_lists_before,
+            system_lists_after=system_lists_after,
+        )
+        report["preservation"] = preservation
+        report["validation"]["material_preservation_status"] = preservation["status"]
+
         validation = details["validation"]
         if not validation["final_head_matches_expected"]:
             raise RehearsalGuardError(
@@ -523,9 +974,14 @@ async def run_rehearsal_migrate(
             raise RehearsalGuardError(
                 "Canonical system campaign lists are missing after migration rehearsal."
             )
+        if preservation["status"] == "failed":
+            raise RehearsalGuardError(
+                "Material-table preservation check failed after migration rehearsal; "
+                "see the report's aggregate preservation section."
+            )
 
         if run_audit:
-            report["audit"] = _run_reconciliation_audit(values, empty_dotenv, output_dir)
+            report["audit"] = _run_reconciliation_audit(values, empty_dotenv, resolved_output_dir)
             if report["audit"]["exit_code"] != 0:
                 raise RehearsalGuardError(
                     "Reconciliation audit failed after migration rehearsal; see report."
@@ -547,7 +1003,7 @@ async def run_rehearsal_migrate(
             empty_dotenv.unlink(missing_ok=True)
         except OSError:
             pass
-        report_path = _write_report(output_dir, report)
+        report_path = _write_report(resolved_output_dir, report)
 
     return report, report_path
 
@@ -566,13 +1022,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-dir",
-        default=str(DEFAULT_OUTPUT_DIR),
-        help="Directory for the rehearsal report and optional audit artifacts.",
+        required=True,
+        help=(
+            "Explicit external, restricted output directory (outside Git/workspace "
+            "and cloud-synced folders)."
+        ),
     )
     parser.add_argument(
         "--run-audit",
         action="store_true",
         help="Run the read-only reconciliation audit after migration reaches head 123.",
+    )
+    parser.add_argument(
+        "--confirm-encrypted-storage",
+        action="store_true",
+        help=(
+            "Required for prod_rehearsal_test after verifying the Docker Desktop/WSL "
+            "VHDX backing drive is encrypted and output path is external/restricted."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -587,11 +1054,20 @@ def main(argv: list[str] | None = None) -> int:
                 env_file=env_file,
                 output_dir=output_dir,
                 run_audit=bool(args.run_audit),
+                confirm_encrypted_storage=bool(args.confirm_encrypted_storage),
             )
         )
     except RehearsalGuardError as exc:
         print(f"phase5f_rehearsal_migrate: refused: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        error = _sanitize_error(exc)
+        print(
+            "phase5f_rehearsal_migrate: failed: "
+            f"{error.get('type')} {error.get('reason', '')}".strip(),
+            file=sys.stderr,
+        )
+        return 1
 
     migration = report.get("migration", {})
     target = report.get("target", {})
@@ -603,6 +1079,15 @@ def main(argv: list[str] | None = None) -> int:
         f"applied={len(migration.get('applied_versions') or [])} "
         f"duration={report.get('duration_seconds')}s status={report.get('status')}"
     )
+    preservation = report.get("preservation") or {}
+    if preservation:
+        print(
+            "phase5f_rehearsal_migrate: preservation "
+            f"status={preservation.get('status')} "
+            f"tables_checked={preservation.get('tables_checked')} "
+            f"expected_changes={len(preservation.get('expected_changed_tables', []))} "
+            f"unexpected_changes={len(preservation.get('unexpected_changes', []))}"
+        )
     audit = report.get("audit")
     if audit:
         print(
@@ -614,8 +1099,8 @@ def main(argv: list[str] | None = None) -> int:
     if report.get("status") != "passed":
         error = report.get("error") or {}
         print(
-            f"phase5f_rehearsal_migrate: failed: {error.get('type', 'Error')}: "
-            f"{error.get('message', 'unknown error')}",
+            f"phase5f_rehearsal_migrate: failed: {error.get('type', 'Error')} "
+            f"{error.get('reason') or error.get('message') or ''}".strip(),
             file=sys.stderr,
         )
         return 1

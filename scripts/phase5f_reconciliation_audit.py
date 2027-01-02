@@ -8722,6 +8722,37 @@ async def run_cli(
     except SchemaCompatibilityError as exc:
         print(f"phase5f_reconciliation_audit: {exc}", file=sys.stderr)
         return 3
+    except asyncpg.PostgresConnectionError as exc:
+        print(
+            "phase5f_reconciliation_audit: database connection failed "
+            f"({type(exc).__name__}); raw connection details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
+    except asyncpg.PostgresError as exc:
+        sqlstate = str(getattr(exc, "sqlstate", "") or "unknown")
+        if len(sqlstate) != 5 or not sqlstate.isalnum():
+            sqlstate = "unknown"
+        print(
+            "phase5f_reconciliation_audit: database error "
+            f"(type={type(exc).__name__}, sqlstate={sqlstate}); raw error text suppressed.",
+            file=sys.stderr,
+        )
+        return 4
+    except (OSError, TimeoutError) as exc:
+        print(
+            "phase5f_reconciliation_audit: io/timeout failure "
+            f"({type(exc).__name__}); raw details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
+    except Exception as exc:
+        print(
+            "phase5f_reconciliation_audit: audit failed "
+            f"({type(exc).__name__}); raw details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
     if print_json:
         print(json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=True))
     else:
@@ -8770,9 +8801,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    return asyncio.run(
-        run_cli(mode=args.mode, output_dir=args.output_dir, print_json=args.json)
-    )
+    try:
+        return asyncio.run(
+            run_cli(mode=args.mode, output_dir=args.output_dir, print_json=args.json)
+        )
+    except Exception as exc:
+        print(
+            "phase5f_reconciliation_audit: failed "
+            f"({type(exc).__name__}); raw details suppressed.",
+            file=sys.stderr,
+        )
+        return 4
 
 
 if __name__ == "__main__":

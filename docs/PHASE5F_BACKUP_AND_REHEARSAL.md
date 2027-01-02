@@ -3,9 +3,8 @@
 Operational procedure for manually backing up the production application
 database, restoring it into an isolated local rehearsal environment, migrating
 only (not starting the application), and running the existing read-only
-reconciliation audit. This phase does not connect to production; every command
-here is for the approved human operator to run during a later approved
-checkpoint.
+reconciliation audit. This document is for the approved human operator during a
+later approved checkpoint; agents must not connect to production.
 
 Approved baseline facts and decisions:
 
@@ -16,16 +15,14 @@ Approved baseline facts and decisions:
 - Off-hours maintenance windows are acceptable.
 - Management reconciliation initially uses an exported worklist, not a new UI.
 - Schema hardening remains a separate post-reconciliation change.
-- Backend baseline: draft PR #121 at
-  `a200205366a4130aeadb7e351b85e2857547beb2`. Target migration head: **123**.
+- Target migration head: **123**.
 
 ## 1. What the application database backup includes and excludes
 
 **Application database backup (this procedure):** the `public` schema of the
-Supabase `postgres` database dump, including application tables, data,
-`_migrations` history, indexes, constraints, sequences, triggers, functions,
-and application-owned objects, using PostgreSQL custom format so restore
-preserves them in one integrity-checked archive.
+Supabase `postgres` database in PostgreSQL custom format, including application
+tables, data, `_migrations` history, indexes, constraints, sequences, triggers,
+functions, and application-owned objects.
 
 **Local restore adjustments:** the dump is created with `--no-owner
 --no-privileges` so Supabase-managed roles (`postgres`, `supabase_admin`, etc.)
@@ -34,10 +31,27 @@ role. The application schema is `public`; app migrations do not create
 extensions (`gen_random_uuid()` is built into PostgreSQL 13+; the repository
 contains no `CREATE EXTENSION`). Supabase default extensions normally live in
 its managed `extensions` schema and are not needed by the application code.
-Identify extensions in production with the read-only query in section 2 and
-record them in the backup manifest; if a required extension object is actually
-referenced by `public`, install that extension in the rehearsal environment
-before restoring.
+
+**Source schema / extension / large-object validation (required before export):**
+
+- Run the read-only source metadata queries in section 2. Record the server
+  version, applied migration head, extension list, non-managed schemas, public
+  base-table/sequence counts, and `large_object_count` in the backup manifest.
+- **Large objects are not included by a `--schema=public` dump** (verified by a
+  synthetic probe: `pg_dump --schema=public` emitted only the public table and
+  no `LARGE OBJECT`/`BLOB` entries). If `pg_largeobject_metadata` reports any
+  large objects, stop: confirm whether the application depends on them and
+  obtain separate approval for a large-object/full-database backup instead of
+  assuming the public-schema archive is complete.
+- **Extensions:** compare the source extension list with the extension list in
+  `restore_report.json`. If any public object depends on an extension that is
+  not installed by default in the rehearsal database, install that extension in
+  the rehearsal environment before restoring (`CREATE EXTENSION IF NOT EXISTS
+  ...`) and record it. Supabase-managed schemas/extensions are not part of the
+  application backup.
+- **Other schemas:** confirm the non-managed schema query returns no
+  application-owned schema outside `public`. If one exists, stop and obtain a
+  revised backup plan; do not assume it is included.
 
 **Not included — requires separate disaster-recovery treatment:**
 
@@ -47,7 +61,7 @@ before restoring.
   Edge Functions, Realtime configuration, Vault secrets, project API keys.
 - Database roles/grants/ownership/passwords, network restrictions.
 - External object storage used by the application: Cloudflare R2 buckets
-  (signed contracts/archives, ad-creative assets) and their credentials.
+  (signed contracts/archives, ad-creative assets) and credentials.
 - Provider state and secrets: Twilio messaging/call configuration, Resend,
   Documenso envelopes, Meta/Facebook lead/ad configuration, Render environment
   variables, Vercel environment variables, GitHub Actions secrets
@@ -55,29 +69,32 @@ before restoring.
 - Application code/configuration (Git repositories).
 
 An application database backup is therefore **not** a complete
-disaster-recovery backup. A successful production recovery also needs the
-secret inventory above and external-storage/provider recovery, or an explicit
-decision to accept loss of those external artifacts.
+disaster-recovery backup. Production recovery also needs the secret inventory
+above and external-storage/provider recovery, or an explicit decision to accept
+loss of those external artifacts.
 
 ## 2. Supabase dashboard navigation and pre-export checks
 
 Perform these steps in the Supabase dashboard (no credentials or connection
-strings should be printed, pasted into logs, or saved in Git):
+strings may be printed, pasted into logs, or saved in Git):
 
 1. Sign in at the Supabase dashboard and select the DBA Systems project.
-2. Confirm the PostgreSQL major version: **Project Settings (gear) →
-   Database** (or **General**) shows the PostgreSQL version, or run
-   `SHOW server_version;` in the SQL Editor. Record it in the backup manifest.
-   Use a `pg_dump` client whose major version is **greater than or equal to**
-   the production server major version (`postgres:18` is used below; Supabase
-   Free projects are typically PostgreSQL 15 or 17 today, so the 18 client is
-   compatible; if production ever exceeds 18, use a matching newer client).
-3. Check **Database → Backups** to see whether any provider backups or PITR
-   exist. Even if visible, the approved decision is not to rely on them; the
-   manual verified backup below is mandatory. Note what is shown (Free tier
-   commonly provides none/PITR is unavailable).
-4. In **SQL Editor**, run these read-only metadata queries and save the output
-   to the backup manifest (they return no customer rows):
+2. Confirm the PostgreSQL major version: **Project Settings (gear) → Database**
+   (or **General**) shows the PostgreSQL version, or run
+   `SHOW server_version;` in the **SQL Editor**. Record it. Use a `pg_dump`
+   client whose major version is greater than or equal to the production server
+   major version (`postgres:18` below; if production ever exceeds 18, use a
+   matching newer client).
+3. Check **Database → Backups** and record what is shown. Do not rely on
+   provider backups/PITR; the manual verified backup below is mandatory.
+4. Download the server root certificate: **Project Settings → Database → SSL
+   Configuration** (or the **Connect** dialog's SSL instructions) → **Download
+   certificate**. Save the downloaded file (for example `prod-ca-2021.crt`; use
+   the exact filename the dashboard provides) into a local certificate folder
+   such as `D:\DBA-Backups\phase5f\certs\`. This certificate is public, not a
+   credential, but its path is mounted read-only into the export containers.
+5. In **SQL Editor**, run these read-only metadata queries (no customer rows
+   are returned) and save the output in the backup manifest:
 
    ```sql
    SHOW server_version;
@@ -89,110 +106,232 @@ strings should be printed, pasted into logs, or saved in Git):
           COUNT(*) AS applied_migrations
    FROM public._migrations;
    SELECT version, name, applied_at FROM public._migrations ORDER BY version;
+   SELECT COUNT(*) AS large_object_count FROM pg_largeobject_metadata;
+   SELECT COUNT(*) AS public_base_tables
+   FROM information_schema.tables
+   WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
+   SELECT COUNT(*) AS public_sequences
+   FROM information_schema.sequences
+   WHERE sequence_schema = 'public';
+   SELECT DISTINCT table_schema
+   FROM information_schema.tables
+   WHERE table_schema NOT IN (
+     'pg_catalog', 'information_schema', 'public', 'extensions',
+     'auth', 'storage', 'realtime', 'vault', 'graphql', 'graphql_public',
+     'pgsodium', 'pgsodium_masks', 'net', 'supabase_functions',
+     'supabase_migrations'
+   )
+   ORDER BY table_schema;
    ```
 
    If `public._migrations` is missing, stop and confirm the project/database is
-   the application database before exporting.
-5. Obtain the connection fields from the top bar **Connect → Connection
-   string**:
+   the application database. If the last query returns any schema, confirm it
+   is not application-owned before proceeding. If `large_object_count` is
+   greater than zero, stop and obtain separate approval for large-object/full
+   database backup treatment (the public-schema dump does not include large
+   objects).
+
+6. Obtain connection fields from the top bar **Connect → Connection string**:
    - Use **Session pooler** (port 5432, IPv4-compatible) or **Direct** if the
      dashboard/network supports IPv4; do not use the **Transaction pooler**
      (port 6543) for `pg_dump`.
    - Record host, port (5432), database name (`postgres`), and the exact
      username shown (Session pooler usernames are typically
      `postgres.<project-ref>`; Direct is usually `postgres`). Copy only the
-     individual fields; do not save the full URI containing the password.
-6. Database password: use the existing password from the team password
-   manager. If it is unknown, **Project Settings → Database → Database
-   password → Reset** generates a new one. Resetting the password breaks
-   consumers using the old password (Render `DATABASE_URL`, GitHub Actions
-   `DATABASE_URL`); coordinate and update those secrets immediately if a reset
-   is necessary.
-7. If **Project Settings → Database → Network restrictions** is enabled,
-   temporarily allow the operator's current public IP, and remove that rule
-   after the export.
+     individual fields; do not save the full URI containing the password. The
+     hostname must match the server certificate for `verify-full`.
+7. Database password: use the existing password from the team password
+   manager. **Do not reset the production password** as part of this procedure
+   unless a separate approval and consumer-update plan (Render `DATABASE_URL`,
+   GitHub Actions `DATABASE_URL`) exists. If the password is unknown, stop and
+   request that separate approval/coordination.
+8. **Do not change production network restrictions** as part of this procedure
+   without separate approval. If the connection is blocked, stop and request a
+   temporary approved access window; remove any approved rule immediately after
+   the export.
 
-## 3. Secure local backup storage (Windows)
+## 3. Storage security and secure local paths
 
-Store backups only on a locally attached, **encrypted** volume (BitLocker or
-Windows Device Encryption) that is **not** inside a Git repository and **not**
-inside OneDrive, Dropbox, Google Drive, iCloud Drive, or another sync folder.
+**Docker Desktop/WSL backing storage is the real database-copy location.**
+The isolated rehearsal database lives inside Docker Desktop's WSL2 VHDX, not
+only in the dump file. Restoring production data there requires the Windows
+drive holding that VHDX to be encrypted (BitLocker or Windows Device
+Encryption). Verifying only the exported dump location is insufficient.
 
-```powershell
-# Confirm drive encryption is on for the target volume (for example D:).
-manage-bde -status D:
+Exact Windows verification steps:
 
-# Create the backup root and restrict NTFS access to the current user and SYSTEM.
-$BackupRoot = 'D:\DBA-Backups\phase5f'
-New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
-icacls $BackupRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" "SYSTEM:(OI)(CI)F"
-```
+1. Locate the Docker Desktop disk image location: Docker Desktop **Settings →
+   Resources → Advanced → Disk image location**, or run:
 
-Requirement: `manage-bde -status` must show `Protection Status: Protection On`
-(or Windows Settings → Privacy & security → Device encryption must show
-encryption on). If the volume cannot be encrypted, encrypt the archive with
-7-Zip AES-256 or GPG and keep the passphrase in the separate password manager;
-never store the passphrase with the backup. Keep the backup out of Git; verify
-that `git status` does not see it if the path is near the workspace.
+   ```powershell
+   & backend\scripts\phase5f_rehearsal.ps1 -Action storage-check
 
-Never write credentials to files; never echo `PGPASSWORD` or a connection
-string. Clear `PGPASSWORD` after use.
+   # Equivalent manual discovery:
+   Get-ChildItem "$env:LOCALAPPDATA\Docker\wsl" -Recurse -Filter *.vhdx |
+       Select-Object FullName, Length
+   docker info --format '{{.DockerRootDir}}'
+   ```
+
+   On this PC the Docker Desktop data VHDX was found at
+   `C:\Users\<user>\AppData\Local\Docker\wsl\disk\docker_data.vhdx` and the
+   Docker internal distro VHDX at
+   `C:\Users\<user>\AppData\Local\Docker\wsl\main\ext4.vhdx`. `docker
+   info` reporting `/var/lib/docker` is the path inside the Linux VM, not the
+   Windows backing file.
+
+2. In an **elevated (Run as administrator)** PowerShell window, verify the
+   drive holding every Docker/WSL VHDX has encryption enabled:
+
+   ```powershell
+   $vhdx = Get-ChildItem "$env:LOCALAPPDATA\Docker\wsl" -Recurse -Filter *.vhdx |
+       Select-Object -First 1
+   $drive = [System.IO.Path]::GetPathRoot($vhdx.FullName).TrimEnd('\')
+
+   manage-bde -status $drive
+   # Protection Status must be: Protection On
+
+   Get-BitLockerVolume -MountPoint $drive |
+       Format-List MountPoint, VolumeStatus, ProtectionStatus, EncryptionPercentage
+   ```
+
+   Non-elevated PowerShell can report access denied; that is not verification
+   success. Also check Windows **Settings → Privacy & security → Device
+   encryption** for the same drive.
+
+3. If the drive is not encrypted: enable BitLocker/device encryption for the
+   drive, or move Docker Desktop **Settings → Resources → Advanced → Disk
+   image location** to an encrypted local volume, apply and restart Docker
+   Desktop, then repeat step 1-2 and confirm the new VHDX path is on the
+   encrypted drive. Do not restore a production copy until this is confirmed.
+
+4. The manual dump, certificate, source aggregate captures, audit artifacts,
+   and rehearsal reports must also be stored on an encrypted local volume,
+   outside Git repositories and cloud-synchronized folders (OneDrive, Dropbox,
+   Google Drive, iCloud Drive). Restrict directory access:
+
+   ```powershell
+   $BackupRoot = 'D:\DBA-Backups\phase5f'
+   New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
+   icacls $BackupRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" "SYSTEM:(OI)(CI)F"
+   ```
+
+   Scripts validate the output directory is explicit, outside Git/workspace and
+   cloud-synced folders, create it, and restrict NTFS permissions. For
+   production-copy runs the operator must pass
+   `-ConfirmEncryptedStorage` (PowerShell restore) or
+   `--confirm-encrypted-storage` (Python migration runner) only after
+   completing this storage verification. The attestation is recorded in the
+   report; it is not a substitute for actually verifying encryption.
+
+**Temporary files and audit artifacts:** setup passes the random local DB
+password to Docker via an inherited environment variable cleared in `finally`
+(no password temp file is written). The Python runner creates an empty
+temporary `DOTENV_FILE` (no content/secrets) and deletes it in `finally`.
+Restore/verify reports are written atomically inside the restricted output
+directory. Audit artifacts (redacted worklists/manifests) contain record IDs and
+display names even though sensitive payloads are omitted; store them in the
+restricted output directory, never in Git or cloud-synced folders. Failed
+restore/verify reports overwrite any previous report in that output directory
+with `status: failed`.
 
 ## 4. Exact production export steps (Windows PowerShell 5.1)
 
-The Docker image `postgres:18` provides the `pg_dump`/`pg_restore` clients and
-matches the repository CI/rehearsal major version. Check it first:
+The `postgres:18` image provides PostgreSQL clients matching the repository
+CI/rehearsal major version. Check it:
 
 ```powershell
 docker run --rm postgres:18 pg_dump --version
 docker run --rm postgres:18 pg_restore --version
 ```
 
-Set the non-secret connection fields (values taken from the Supabase dashboard
-in section 2; never include the password):
+Set non-secret fields (values from section 2; never include the password):
 
 ```powershell
 $BackupRoot = 'D:\DBA-Backups\phase5f'
-$DbHost = '<session-pooler-host-from-dashboard>'
+$CertDir = Join-Path $BackupRoot 'certs'
+$CertFile = 'prod-ca-2021.crt'   # replace with the exact downloaded certificate filename
+$SqlDir = Join-Path (Get-Location) 'backend\scripts'
+
+$DbHost = '<session-pooler-or-direct-host-from-dashboard>'
 $DbPort = 5432
 $DbName = 'postgres'
 $DbUser = '<exact-username-from-dashboard>'
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $DumpDir = Join-Path $BackupRoot $Stamp
-New-Item -ItemType Directory -Path $DumpDir | Out-Null
+New-Item -ItemType Directory -Path $DumpDir -Force | Out-Null
+
+if (-not (Test-Path -LiteralPath (Join-Path $CertDir $CertFile) -PathType Leaf)) {
+    throw 'Supabase root certificate not found; download it from Project Settings -> Database -> SSL Configuration.'
+}
 ```
 
-Prompt for the password without echoing it, and place it only in the current
-process environment for the duration of the dump:
+Prompt for the password without echoing it and perform the **before-dump
+aggregate capture, dump, and after-dump aggregate capture inside one
+`try/finally`** so `PGPASSWORD` is always cleared, including failed exports:
 
 ```powershell
 $secure = Read-Host 'Supabase database password' -AsSecureString
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
 try {
-    $env:PGPASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    try {
+        $env:PGPASSWORD = $plain
+
+        # 1) Aggregate-only source material-table counts immediately BEFORE the dump.
+        docker run --rm `
+          --env PGPASSWORD `
+          --env PGSSLMODE=verify-full `
+          --env PGSSLROOTCERT="/certs/$CertFile" `
+          --mount "type=bind,source=$CertDir,target=/certs,readonly" `
+          --mount "type=bind,source=$SqlDir,target=/sql,readonly" `
+          --mount "type=bind,source=$DumpDir,target=/backup" `
+          postgres:18 psql --host=$DbHost --port=$DbPort --username=$DbUser --dbname=$DbName `
+            -v ON_ERROR_STOP=1 -q -t -A -F '|' `
+            --file=/sql/phase5f_source_aggregates.sql `
+            --output="/backup/source_aggregates_before_$Stamp.txt"
+        if ($LASTEXITCODE -ne 0) { throw 'Pre-dump aggregate capture failed; no backup was produced.' }
+
+        # 2) Application database dump (public schema only, custom format).
+        docker run --rm `
+          --env PGPASSWORD `
+          --env PGSSLMODE=verify-full `
+          --env PGSSLROOTCERT="/certs/$CertFile" `
+          --mount "type=bind,source=$CertDir,target=/certs,readonly" `
+          --mount "type=bind,source=$DumpDir,target=/backup" `
+          postgres:18 pg_dump `
+            --host=$DbHost --port=$DbPort --username=$DbUser --dbname=$DbName `
+            --schema=public --format=custom --no-owner --no-privileges `
+            --file="/backup/prod_app_$Stamp.dump"
+        if ($LASTEXITCODE -ne 0) { throw 'Production dump failed; existing backups were not removed.' }
+
+        # 3) Aggregate-only source material-table counts immediately AFTER the dump.
+        docker run --rm `
+          --env PGPASSWORD `
+          --env PGSSLMODE=verify-full `
+          --env PGSSLROOTCERT="/certs/$CertFile" `
+          --mount "type=bind,source=$CertDir,target=/certs,readonly" `
+          --mount "type=bind,source=$SqlDir,target=/sql,readonly" `
+          --mount "type=bind,source=$DumpDir,target=/backup" `
+          postgres:18 psql --host=$DbHost --port=$DbPort --username=$DbUser --dbname=$DbName `
+            -v ON_ERROR_STOP=1 -q -t -A -F '|' `
+            --file=/sql/phase5f_source_aggregates.sql `
+            --output="/backup/source_aggregates_after_$Stamp.txt"
+        if ($LASTEXITCODE -ne 0) { throw 'Post-dump aggregate capture failed; review the dump before relying on it.' }
+    } finally {
+        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        $plain = $null
+    }
 } finally {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
 }
 ```
 
-Export the `public` schema application database to the bind-mounted backup
-directory (binary dump is written by the container, never by PowerShell text
-redirection):
+The capture SQL file prints only material table names and counts (`table|count`),
+never row contents. If source counts differ between the two files, concurrent
+production writes were observed; the restored counts must fall within the
+observed before/after range for those tables (see section 6 and section 8).
 
-```powershell
-docker run --rm `
-  --env PGPASSWORD `
-  --env PGSSLMODE=require `
-  --mount "type=bind,source=$DumpDir,target=/backup" `
-  postgres:18 pg_dump `
-    --host=$DbHost --port=$DbPort --username=$DbUser --dbname=$DbName `
-    --schema=public --format=custom --no-owner --no-privileges `
-    --file=/backup/prod_app_$Stamp.dump
-if ($LASTEXITCODE -ne 0) { throw 'Production dump failed; do not delete any existing backup.' }
-```
-
-Generate the restore table-of-contents list (metadata only) and verify
-integrity checksum:
+Generate TOC and integrity checksum after password cleanup:
 
 ```powershell
 $dumpFile = Join-Path $DumpDir "prod_app_$Stamp.dump"
@@ -206,68 +345,72 @@ $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dumpFile).Hash.ToLowerInva
 $hash | Set-Content -LiteralPath (Join-Path $DumpDir "prod_app_$Stamp.sha256") -Encoding ASCII
 ```
 
-Write a manifest (no credentials, no customer rows). Enter the PostgreSQL
-version, migration head, extension list, and backup/PITR observation captured
-from section 2:
+Write a manifest (no credentials, no customer rows). Fill the source metadata
+values from section 2; if `source_large_object_count` is greater than zero, stop
+and obtain separate approval instead of treating this public-schema dump as
+complete:
 
 ```powershell
 $dumpInfo = Get-Item -LiteralPath $dumpFile
 $manifest = [ordered]@{
-    captured_at_utc          = $Stamp
-    source_host              = $DbHost
-    source_database          = $DbName
-    source_schema            = 'public'
-    source_server_version    = '<from SHOW server_version>'
-    source_migration_head    = 0
-    source_extensions        = @('<from pg_extension query>')
-    provider_backup_observed = '<what Database -> Backups showed>'
-    dump_file                = $dumpInfo.Name
-    dump_bytes               = $dumpInfo.Length
-    dump_sha256              = $hash
-    dump_format              = 'custom'
-    dump_client              = 'postgres:18'
-    dump_flags               = '--schema=public --no-owner --no-privileges'
-    toc_file                 = "prod_app_$Stamp.toc.txt"
+    captured_at_utc              = $Stamp
+    source_host                  = $DbHost
+    source_database              = $DbName
+    source_schema                = 'public'
+    source_server_version        = '<from SHOW server_version>'
+    source_migration_head        = 0   # replace with migration_head from SQL query
+    source_extensions            = @('<from pg_extension query>')
+    source_other_schemas         = @('<from schema query; expected empty>')
+    source_large_object_count    = 0   # must be 0 for public-schema backup completeness
+    provider_backup_observed     = '<what Database -> Backups showed>'
+    ssl_mode                     = 'verify-full'
+    ssl_root_certificate         = $CertFile
+    dump_file                    = $dumpInfo.Name
+    dump_bytes                   = $dumpInfo.Length
+    dump_sha256                  = $hash
+    dump_format                  = 'custom'
+    dump_client                  = 'postgres:18'
+    dump_flags                   = '--schema=public --no-owner --no-privileges'
+    toc_file                     = "prod_app_$Stamp.toc.txt"
+    source_aggregates_before     = "source_aggregates_before_$Stamp.txt"
+    source_aggregates_after      = "source_aggregates_after_$Stamp.txt"
 }
 $manifest | ConvertTo-Json -Depth 6 |
     Set-Content -LiteralPath (Join-Path $DumpDir 'backup_manifest.json') -Encoding UTF8
 ```
 
-Clear the password environment variable and remove the temporary network rule:
-
-```powershell
-Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-```
-
-Keep at least two verified backups (the latest and a previous known-good one)
-and record the SHA-256 values somewhere separate from the backup (for example
-the team password manager) so tampering/corruption can be detected.
+Keep at least two verified backups and record SHA-256 values separately (for
+example in the team password manager). Store the certificate directory with the
+same restricted access rules.
 
 ## 5. Isolated rehearsal environment (separate from QA and production)
 
-The repository helper `backend/scripts/phase5f_rehearsal.ps1` provisions a
-separate PostgreSQL container and database named `prod_rehearsal_test`:
+`backend/scripts/phase5f_rehearsal.ps1` provisions and verifies a separate
+PostgreSQL environment:
 
-- **Database container:** `dba_prod_rehearsal_test`, image `postgres:18`
-  (or a compatible 18.x local image), volume
-  `dba_prod_rehearsal_test_pgdata`, attached only to the internal-only Docker
-  network `dba_prod_rehearsal_test_net` (no outbound route, no external DNS).
-- **Loopback access:** `dba_prod_rehearsal_test_proxy` is a stateless Perl
-  TCP forwarder (`phase5f_rehearsal_proxy.pl`) with no credentials and no data.
-  It publishes the database only on `127.0.0.1:55432`. The database container
-  itself remains without an outbound route; Docker Desktop's internal networks
-  cannot publish host ports directly, so this narrow forwarder is the only
-  network edge.
-- **Local credentials:** a random local-only password is generated by `setup`
-  and written to `backend/.env.rehearsal` (gitignored by `.env*`,
-  ACL-restricted to the current user and SYSTEM). It is never a production
-  credential and never contains provider keys or QA settings.
-- **No provider communication/workers:** the rehearsal runtime contains only
-  PostgreSQL; the migration runner never starts the FastAPI app or workers.
-- **Existing environment untouched:** the script refuses port 5432 and
-  database names not ending `_rehearsal_test`; `dba_postgres_test` and its
-  volume are never referenced or modified. Ordinary QA data and `.env.test`
-  are not used.
+- **Database container:** `dba_prod_rehearsal_test`, image `postgres:18`,
+  volume `dba_prod_rehearsal_test_pgdata`, attached only to the internal-only
+  network `dba_prod_rehearsal_test_net` (no outbound route/DNS). Identity labels
+  `phase5f.rehearsal=true`, `phase5f.rehearsal.role=database`.
+- **Loopback access:** stateless proxy `dba_prod_rehearsal_test_proxy` with
+  labels `phase5f.rehearsal=true`, `role=proxy`, matching `port` publishes only
+  `127.0.0.1:55432`; attached to the edge network and the internal network. No
+  credentials or data in the proxy. Docker Desktop internal networks cannot
+  publish host ports directly; this narrow forwarder is the only edge.
+- **Local credentials:** random local-only password written to
+  `backend/.env.rehearsal` (gitignored by `.env*`, ACL-restricted). The script
+  only accepts env file paths directly in `backend\` named `.env.rehearsal` or
+  `.env.rehearsal.<suffix>`; `.env`, `.env.test`, and arbitrary configuration
+  paths are rejected for every action (including teardown).
+- **Existing environment untouched:** port 5432 and non-`*_rehearsal_test`
+  database names are refused; `dba_postgres_test`, QA data, `.env.test`, and
+  development services are never referenced.
+- **Runtime identity verification:** before restore/verify/migrate the scripts
+  verify the local Docker context endpoint (`npipe://` or
+  `unix:///var/run/docker.sock`, rejecting remote TCP/SSH contexts), database
+  container identity/state/labels, exact internal network attachment,
+  `Internal=true`, dedicated volume mount, proxy labels/loopback-only publishing,
+  and target database existence.
 
 Commands:
 
@@ -275,172 +418,215 @@ Commands:
 # First-time setup (empty prod_rehearsal_test database)
 & backend\scripts\phase5f_rehearsal.ps1 -Action setup
 
-# Inspect without touching anything
+# Inspect storage backing files and status
+& backend\scripts\phase5f_rehearsal.ps1 -Action storage-check
 & backend\scripts\phase5f_rehearsal.ps1 -Action status
-& backend\scripts\phase5f_rehearsal.ps1 -Action verify
 
 # Stop/start during later sessions
 & backend\scripts\phase5f_rehearsal.ps1 -Action stop
 & backend\scripts\phase5f_rehearsal.ps1 -Action start
 
-# Remove containers only (keeps volume/data)
-& backend\scripts\phase5f_rehearsal.ps1 -Action teardown
-
-# Clean teardown for a fresh restore (removes container, volume, networks, env file)
+# Clean teardown for a fresh restore (removes container, volume, networks, validated env file)
 & backend\scripts\phase5f_rehearsal.ps1 -Action teardown -PurgeVolume
 ```
 
 If `postgres:18` is not locally available and the machine is offline, confirm
-an available local image is PostgreSQL 18.x and pass `-Image postgres:latest`
-to `setup`, `restore` (the image used for `pg_restore`), and document the exact
-image in the rehearsal report. Do not silently use an older major client than
-production.
+an available local image is PostgreSQL 18.x before passing `-Image`; do not
+silently use an older major client than production.
 
 ## 6. Restore the production dump locally
 
-Prerequisites: `-Action setup` has been run and `prod_rehearsal_test` is empty;
-the dump file is on the encrypted local volume and its SHA-256 matches
-`backup_manifest.json`.
+Prerequisites: setup completed; `prod_rehearsal_test` is empty; Docker/WSL
+VHDX backing storage encryption verified (section 3) and audit/backup paths are
+on the encrypted local volume outside Git/cloud sync; dump SHA-256 matches the
+manifest; source aggregate captures exist.
+
+`-ExpectedSha256` and `-ExpectedMigrationHead` are **mandatory**. For
+`prod_rehearsal_test`, `-ConfirmEncryptedStorage` and both source aggregate
+capture files are also mandatory. `-OutputDir` is always explicit and must be
+outside the workspace/Git/cloud-synced folders.
 
 ```powershell
 & backend\scripts\phase5f_rehearsal.ps1 -Action restore `
   -DumpPath 'D:\DBA-Backups\phase5f\<stamp>\prod_app_<stamp>.dump' `
   -ExpectedSha256 '<sha256-from-backup_manifest>' `
-  -ExpectedMigrationHead <number-from-Supabase-_migrations-query> `
+  -ExpectedMigrationHead <source-migration-head-from-SQL-query> `
+  -SourceAggregatesBeforePath 'D:\DBA-Backups\phase5f\<stamp>\source_aggregates_before_<stamp>.txt' `
+  -SourceAggregatesAfterPath 'D:\DBA-Backups\phase5f\<stamp>\source_aggregates_after_<stamp>.txt' `
+  -ConfirmEncryptedStorage `
   -OutputDir 'D:\DBA-Rehearsal\outputs'
 ```
 
-The script:
+Restore behaviour:
 
-1. Refuses a missing file, a SHA-256 mismatch, a non-empty target, or a
-   non-rehearsal database name; never prints the password.
-2. Drops only the empty `public` schema in the isolated database and restores
-   the custom dump with a helper container on the internal network using
-   `pg_restore --no-owner --no-privileges --single-transaction
-   --exit-on-error` (the dump's `CREATE SCHEMA public` then recreates it
-   cleanly).
-3. Runs read-only verification inside the isolated container: server version,
-   migration head/count, table/index/constraint/sequence/trigger/function
-   counts, extensions, and records the dump hash as verified in
-   `<OutputDir>\restore_report.json`.
-4. Fails if `-ExpectedMigrationHead` was supplied and does not match the
-   restored `_migrations` head.
+1. Validates the explicit output directory, writes a `status: started` report so
+   any stale success report is replaced immediately, then performs mandatory
+   checksum verification, environment verification (local Docker context,
+   container labels, internal network, volume, proxy port, target database),
+   and target-empty check.
+2. Restores with `pg_restore --no-owner --no-privileges --single-transaction
+   --exit-on-error` from a helper container on the internal network.
+3. Verifies server version, restored migration head/count, schema object counts
+   and extensions, and requires the restored migration head to equal the
+   provided expected source head.
+4. Runs `phase5f_rehearsal_preservation.py compare-restore` against the source
+   aggregate captures and writes `preservation_report.json` in the output
+   directory; a mismatch fails the restore.
+5. Writes `restore_report.json` with `status: passed` only after all checks pass.
+   Any failure (including preflight/checksum/empty-target/restore/head/
+   preservation) overwrites it with `status: failed`, `error.stage`, safe reason,
+   and `checksum.verified` reflecting only actual hash matching; raw database/
+   Docker output is never printed or stored. The console outputs only a safe
+   stage summary and report path.
 
-If restore fails: do not reuse a partially restored database. Run
-`-Action teardown -PurgeVolume`, run `-Action setup` again, confirm the dump
-SHA-256, and retry. A corrupted dump cannot be repaired; use the previous
-verified backup.
+Restore errors never expose raw PostgreSQL messages, row values, SQL parameters,
+or Docker stderr. If restore fails, run `teardown -PurgeVolume`, `setup`,
+confirm the dump hash and source metadata, and retry. Do not restore over a
+non-empty rehearsal database.
 
 ## 7. Migration-only rehearsal and reconciliation audit
 
-Run the canonical migration path without the application:
+Run the canonical migration path without the application, with an explicit
+external restricted output directory and encrypted-storage attestation for
+production-copy runs:
 
 ```powershell
 & backend\venv\Scripts\python.exe backend\scripts\phase5f_rehearsal_migrate.py `
   --env-file backend\.env.rehearsal `
   --output-dir 'D:\DBA-Rehearsal\outputs' `
+  --confirm-encrypted-storage `
   --run-audit
 ```
 
-Behaviour and safeguards:
+Important safety changes:
 
-- Guard: requires `APP_ENV=test`, loopback host, explicit non-5432 loopback
-  port, a `*_rehearsal_test` database name (for example `prod_rehearsal_test`),
-  `DB_SSL=disable`, and refuses `ALLOW_PRODUCTION_DATABASE_WRITES` and
-  production/QA env files (`.env`, `.env.test`). It reads only
-  `APP_ENV`/`DATABASE_URL`/`DB_SSL` from the rehearsal env file and forces an
-  empty `DOTENV_FILE` before importing database modules, so plain `.env` is
-  never loaded. Provider credential variables are scrubbed from the process
-  environment.
-- Migration execution: reuses `db.connection.init_database()` (baseline
-  idempotent DDL, all unapplied migrations from `backend/db/migrations`,
-  canonical system-list insert). It does **not** import/start `main.py`, run
-  operator/expense/demo/QA seeds, run SMS backfills, or start overdue
-  callback/response workers.
-- Report: writes `<OutputDir>\migration_rehearsal_report.json` with target
-  metadata (host/port/database, never credentials), initial/final/expected
-  head, applied migrations, durations, before/after schema object and extension
-  counts, schema compatibility preflight (reuses the audit's
-  `verify_schema_compatibility`, required head 123), system-list presence,
-  status, and any sanitized error.
-- Audit: with `--run-audit`, after status passes it runs
-  `scripts/phase5f_reconciliation_audit.py --mode audit` in a minimal safe
-  subprocess environment, writes audit artifacts under
-  `<OutputDir>\reconciliation_audit\` (`reconciliation_manifest.json`,
-  `summary.txt`, `management_review_worklist.md`), and records exit code,
-  manifest checksum/head/counts in the rehearsal report. The initial management
-  worklist for review must come from this isolated production-copy audit, not
-  from production directly. Store these outputs outside Git and cloud-synced
-  folders; they may contain redacted record IDs/display names even though
-  sensitive payloads and customer rows are not included raw.
+- `--output-dir` is required, must be outside Git/workspace and cloud-synced
+  folders, and is created with restricted permissions (NTFS ACL on Windows).
+  For `prod_rehearsal_test`, `--confirm-encrypted-storage` is required and is
+  recorded in the report.
+- Before connecting, the runner verifies the local Docker context endpoint,
+  database container identity/running/labels, internal-only network, dedicated
+  volume, proxy labels/loopback-only port, and target database identity.
+- Guard: `APP_ENV=test`, loopback host, explicit non-5432 port,
+  `*_rehearsal_test` database, `DB_SSL=disable`, no production write flag; env
+  file must be a `.env.rehearsal[.suffix]` file separate from `.env`/`.env.test`;
+  only `APP_ENV`/`DATABASE_URL`/`DB_SSL` are read; plain `.env` is never loaded
+  (empty temp `DOTENV_FILE`, no secrets).
+- Migration execution reuses `db.connection.init_database()` (baseline DDL,
+  unapplied migrations, canonical system-list insert) without starting the
+  application, QA/demo seeds, SMS backfills, or workers.
+- **Safe diagnostics:** failures are reduced to structured fields such as
+  exception type/category/reason, PostgreSQL SQLSTATE, and safe schema
+  identifiers only. Raw database messages, detail/context row values, SQL
+  parameters, credentials, and audit subprocess stderr are suppressed from
+  console output and reports. Audit subprocess failures record exit code and
+  failure reason only; the audit CLI itself also prints safe summaries without
+  raw database errors.
+- **Material preservation check:** before and after migration the runner
+  captures exact row counts for existing material business tables (aggregate
+  counts only). Unchanged tables are verified; row-count changes are classified
+  as expected only when an applied migration SQL statement targets the table
+  with `INSERT`/`DELETE`/`TRUNCATE` or when canonical system-list seeding added
+  missing lists; unexplained changes fail the rehearsal. This accounts for
+  legitimate legacy migrations while flagging unexpected data loss.
+- Report schema version 2 adds runtime verification metadata, storage
+  attestation, material preservation results, and safe diagnostics. `--run-audit`
+  runs the existing read-only reconciliation audit in a minimal safe
+  subprocess environment and records exit code, manifest path/checksum/counts;
+  audit artifacts are written under `<OutputDir>\reconciliation_audit\`.
+- The initial management worklist must come from this isolated production-copy
+  audit, not from production directly. Store outputs only in the restricted
+  external directory; they may contain redacted record IDs/display names even
+  though sensitive payloads are not included.
 
-Synthetic validation performed in this checkpoint (disposable databases only;
-never production data):
+Synthetic validation performed in the safety-correction checkpoint (disposable
+databases only; never production data):
 
-- `synthetic_rehearsal_test` seeded with canonical migrations through head
-  121, then rehearsed: initial head 121 -> final head 123, applied migrations
-  122/123, schema compatibility compatible (51 tables / 1049 columns checked),
-  system lists 23/23, duration recorded, audit exit 0 with manifest checksum.
-- Fresh `fresh_rehearsal_test` from empty schema: initial head null -> 123,
-  123 migrations applied, compatibility true, audit exit 0.
-- Idempotent rerun at head 123: applied 0, status passed.
-- Guard CLI refused a production-looking target with exit code 2 before any
-  connection.
-- Synthetic dump/restore: SHA-256 verified, restore report recorded restored
-  migration head 123 and object counts matching the source; checksum mismatch
-  was refused; checksum-verified restore succeeded.
-- Isolation: database container `dba_prod_rehearsal_test` has an internal-only
-  network (`Internal=true`); outbound TCP/DNS failed inside the container, while
-  host tooling connected through the loopback-only proxy on 127.0.0.1:55432.
-- All synthetic databases and temporary dumps were removed after validation;
-  `prod_rehearsal_test` was left empty for the approved production-copy
-  restore.
+- Targeted unit tests: 36 passed (guard/env/path/Docker identity/error
+  sanitization/preservation/audit redaction).
+- Synthetic upgrade at head 121 -> 123: status passed, preservation verified on
+  41 material tables with 0 unexpected changes, audit exit 0 with manifest
+  checksum.
+- Synthetic dump/restore: mandatory SHA-256 and migration head verified,
+  aggregate preservation comparison verified 41 tables (0 mismatches, 0
+  concurrent), restore report `status: passed`.
+- Failure-mode tests: checksum mismatch, non-empty target, missing production
+  encrypted-storage attestation, and env-file path `.env` each failed closed;
+  failed restore reports overwrote the previous success report with
+  `status: failed` and a safe `error.stage`, with no raw output.
+- Isolation/storage checks: DB network `Internal=true`, outbound TCP/DNS blocked
+  in DB container, host access only via loopback proxy; storage-check reports
+  VHDX backing files and the drive requiring elevated BitLocker verification.
+- Disposable synthetic databases/dumps were removed after testing;
+  `prod_rehearsal_test` was left empty.
 
-## 8. Integrity checks and recovery procedures
+## 8. Integrity checks, source/restore validation, and recovery
 
 **Backup integrity checks**
 
-- SHA-256 computed at export, stored in `backup_manifest.json` and `.sha256`,
-  and independently recorded; recompute with `Get-FileHash` before every
-  restore and compare (the restore helper enforces `-ExpectedSha256`).
-- `pg_restore --list` TOC generated at export; a complete TOC plus plausible
-  object count/size indicates a complete archive. Confirm the dump is a custom
-  format file and not text-corrupted by shell redirection.
-- Complete a test restore into the isolated rehearsal environment before
-  relying on a backup; compare `restore_report.json` migration head and object
-  counts with the source metadata captured from Supabase.
-- Keep at least two generations; verify the newest backup after each production
-  release or schema change.
+- SHA-256 computed at export, stored in manifest/`.sha256`, and separately
+  recorded; restore requires it as an exact parameter and refuses mismatches.
+- TOC generated at export; confirm complete custom-format archive and plausible
+  size/object count. Never edit a dump or redirect binary output through
+  PowerShell text redirection.
+- Source metadata validation: server version, migration head, extension list,
+  other schemas, public object counts, and `large_object_count` captured in the
+  manifest. Confirm `large_object_count` is zero or obtain separate approved
+  backup treatment; confirm required extensions exist in the preserve/restore
+  environment and compare with `restore_report.json`.
 
-**Local rehearsal recovery**
+**Source/restore aggregate validation and concurrent activity**
 
-- Restore failure: `teardown -PurgeVolume` -> `setup` -> confirm hash ->
-  retry; never restore over a non-empty rehearsal database.
-- Runner/migration failure: report records initial/final head and sanitized
-  error; restore a fresh copy from verified dump and retry; do not manually
-  edit migration history.
-- Corrupted/missing backup: use the previous verified backup; do not modify the
+- Capture aggregate counts immediately before and after the dump using
+  `phase5f_source_aggregates.sql` (table|count only; no records). For each
+  material table: if before and after source counts are equal, restored count
+  must match exactly; if before and after differ, concurrent source activity was
+  observed and restored count must fall within the inclusive min/max range;
+  otherwise verification fails. Unchanged tables are reported as preserved,
+  changed-but-within-range tables as concurrent-consistent, and mismatches/missing
+  tables fail restore. Run backups in quiet periods when possible and re-capture
+  if concurrency prevents verification.
+- Aggregate row counts are practical evidence only; they do not prove row
+  contents. Matching schema object counts are not data preservation proof; the
+  read-only reconciliation audit provides content preservation counts/fingerprints
+  after migration.
+
+**Before/after migration preservation**
+
+- The runner compares material-table counts before/after migrations and fails
+  on unexplained changes; expected changes are explained by matching applied
+  migration SQL statements or canonical system-list seeding. New material
+  tables created by migrations are listed separately. Counts only; no customer
+  rows are printed or stored.
+
+**Recovery procedures**
+
+- Local restore failure: follow the failed report `error.stage`, run
+  `teardown -PurgeVolume` and `setup`, re-verify SHA-256 and metadata, and retry;
+  never reuse a partially restored database. Keep the failed report as audit
+  evidence.
+- Local migration failure: report contains safe SQLSTATE/schema identifiers and
+  initial/final heads; restore a fresh verified copy and retry; do not manually
+  edit `_migrations`.
+- Corrupted/missing backup: use the previous verified backup; never modify the
   archive to skip checks.
 
 **Production recovery from a manual backup (outline)**
 
 1. Provision a replacement Supabase PostgreSQL project/database (same or
-   supported major version) or a clean database if replacing in place; restore
-   required extensions identified in the manifest (application migrations need
-   none beyond built-ins in the current repository).
-2. Restore the custom dump using a client version at least the source server
-   major version (`pg_restore` with a suitable role/privileges appropriate for
-   Supabase; production restore may require the project owner role rather than
-   the local `--no-owner` rehearsal user).
+   supported major version) or a clean database if replacing in place; install
+   required extensions identified in the manifest. Confirm large-object
+   dependencies were separately backed up or recover them from their own backup.
+2. Restore the custom dump with a client version at least the source server
+   major version using a suitable Supabase owner role. Use the verified SHA-256.
 3. Update Render `DATABASE_URL` and the GitHub Actions `DATABASE_URL` secret
-   (and any other consumer) to the replacement database, restart/deploy the
-   backend, and verify startup migrations/health.
-4. Run read-only verification and the reconciliation audit against the restored
-   database; compare findings/fingerprint as appropriate.
-5. Separately restore external/provider state per the DR inventory in section 1
-   (R2 objects, Twilio/Resend/Documenso/Meta configuration and secrets, Render/
-   Vercel env). The application database backup alone does not recover those
-   dependencies.
+   (and any other consumer) with separate approval; restart/deploy backend and
+   verify startup migrations/health.
+4. Run read-only verification and reconciliation audit against the restored
+   database.
+5. Separately restore external/provider state per section 1 (R2 objects,
+   Twilio/Resend/Documenso/Meta configuration/secrets, Render/Vercel env).
+   The application database backup alone does not recover these dependencies.
 
 Recovery point objective is the age of the last verified manual dump because
 Supabase Free tier provider backups/PITR are not assumed. Recovery time depends
@@ -448,45 +634,38 @@ on dump size and manual restore; rehearse locally to measure it.
 
 ## 9. Rollout safeguards required before any production change
 
-- **Feature flags do not neutralize unflagged Phase 5F changes.** The
-  `PHASE4_ENABLED`, `PHASE5D_ENABLED`, and `PHASE5E_ENABLED` flags default off,
-  but the stacked Phase 5F changes also include unflagged authorization,
-  organization cleanup, ingest scope, governance, audit readiness, and startup
-  migration behavior. Merging backend code to `main` deploys and runs
-  `init_database()` on production automatically, so the merge itself is a
-  production behavior change even with all feature flags off. Do not merge the
-  stacked PRs to `main` until the isolated rehearsal, restore rehearsal, and
-  approved production window are complete.
+- **Feature flags do not neutralize unflagged Phase 5F changes.** Flags
+  `PHASE4_ENABLED`, `PHASE5D_ENABLED`, `PHASE5E_ENABLED` default off, but the
+  stacked Phase 5F code also includes unflagged authorization, organization
+  cleanup, ingest scope, governance, audit readiness, and startup migration
+  behavior. Merging backend code to `main` deploys and runs `init_database()`
+  on production automatically, so the merge itself is a production behavior
+  change even with flags off. Do not merge the stack to `main` until isolated
+  rehearsal, restore rehearsal, and the approved production window complete.
 - **Intermediate stacked PR merges must not trigger production deployments.**
-  Render and Vercel deploy from `main`. Keep stacked PRs on feature branches
-  whose bases are prior feature branches; do not retarget/merge intermediate
-  PRs into `main`. Verify `main` protection and Render/Vercel deployment
-  settings before integration. Either merge the verified stack in one approved
-  window or explicitly disable/temporarily coordinate automatic production
-  deployment while integrating; never push directly to `main`.
-- **Initial management worklist comes from the isolated production-copy
-  audit.** Reviewers use the worklist/manifest produced from the restored copy
-  at head 123. When production later reaches head 123 and its read-only audit
-  runs, compare production findings against the isolated-copy worklist
-  (manifest checksum, target fingerprint, migration head, record IDs, issue
-  codes, counts). If the production fingerprint/checksum differs, or records
-  changed/appeared/disappeared, decisions bound to the copy's manifest are
-  stale: invalidate them and re-review the changed items. A decision manifest
-  bound to one audit cannot be applied to a different database state.
-- **Maintenance windows must preserve incoming activity.** Before any write
-  freeze or reconciliation window, the procedure must account for all writers
-  and inbound channels: Twilio inbound SMS/status webhooks, bookmarklet
-  `/api/webhook/ingest`, Documenso document callbacks/webhooks, Meta/Facebook
-  lead webhooks, scheduled email reports (GitHub Actions at 12:00 UTC),
-  overdue callback and SMS response workers, and ordinary UI writes. Do not
-  simply stop the backend and assume providers retry safely: determine and
-  document each provider's retry/redelivery behavior, notify staff to avoid
-  bookmarklet submissions during the window, deliberately pause reports and
-  workers, capture or reconcile missed callbacks after the window, and verify
-  no inbound activity was lost. Take a fresh production audit/fingerprint
-  immediately before applying approved reconciliation and abort on drift. A
-  concrete drain/capture/replay mechanism for each inbound channel must be
-  designed and tested before the production reconciliation window.
+  Render and Vercel deploy from `main`. Keep stacked PRs based on prior feature
+  branches and do not retarget/merge intermediate PRs into `main`. Verify `main`
+  protection and deployment settings before integration; either merge the
+  verified stack in one approved window or explicitly coordinate/disable
+  automatic production deployment during integration. Never push directly to
+  `main`.
+- **Initial worklist and stale-decision handling.** The initial management
+  worklist comes from the isolated production-copy audit. Compare later
+  production findings against it by manifest checksum, target fingerprint,
+  migration head, record IDs, issue codes, and counts. Decisions bound to a
+  differing manifest/fingerprint or to changed/removed/new records are stale
+  and must be invalidated and re-reviewed; never apply a decision manifest
+  bound to one database state against another.
+- **Maintenance windows must not lose inbound activity.** Account for Twilio
+  inbound SMS/status webhooks, bookmarklet `/api/webhook/ingest`, Documenso
+  callbacks/webhooks, Meta/Facebook lead webhooks, scheduled email reports,
+  overdue callback/SMS response workers, and UI writes. Document provider
+  retry/redelivery behavior, notify staff to avoid bookmarklet submissions,
+  deliberately pause reports and workers, capture/reconcile missed callbacks,
+  and design/test a concrete drain/capture/replay mechanism for every inbound
+  channel before production reconciliation. Take a fresh production
+  audit/fingerprint immediately before applying approved reconciliation and
+  abort on drift.
 
 ## 10. Current limitations
 
@@ -494,10 +673,11 @@ on dump size and manual restore; rehearse locally to measure it.
   migration, deployment, PR merge, or production reconciliation.
 - `prod_rehearsal_test` is provisioned locally and left empty; the production
   dump must be obtained by the operator using section 4 and restored using
-  section 6 before running the migration/audit rehearsal in section 7.
+  section 6 before running section 7.
 - Apply/revert reconciliation tooling, decision-manifest tooling, and schema
   hardening remain future gated work.
-- The rehearsal target uses PostgreSQL 18 (matching CI); record the production
-  server major version and confirm client compatibility before export. If the
-  production server major exceeds the available client, use a matching/newer
-  image.
+- Rehearsal uses PostgreSQL 18 (matching CI); record production major version
+  and confirm client compatibility before export.
+- BitLocker verification requires an elevated PowerShell/GUI check by the
+  operator; the scripts record attestation but cannot verify encryption without
+  administrator access.

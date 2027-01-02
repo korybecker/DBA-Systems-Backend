@@ -1,5 +1,58 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.7 - Production-Data Safety Correction Pass
+
+Status: bounded safety correction on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `d87b7fc0defe0a63fc2fbc853669997c0a984871`); migration head remains **123** (no migrations added); no production access/data/credentials, QA database changes, frontend changes, merges, or deployments. Draft PR remains open for review.
+
+### Corrections
+
+1. **Sensitive error disclosure eliminated.**
+   - `phase5f_rehearsal_migrate.py` now produces structured safe diagnostics only: guard messages (credential-redacted), PostgreSQL exception type/SQLSTATE/reason plus validated schema identifiers (`schema_name`/`table_name`/`column_name`/`constraint_name`) or generic operation/connection/io categories. Raw exception messages, detail/context values (emails/phones/row values), SQL parameters, SQL statements, and subprocess stderr are never written to console or reports. Audit subprocess failures record exit code/failure reason only.
+   - `phase5f_reconciliation_audit.py` CLI failures print safe type/SQLSTATE summaries instead of raw database text.
+   - `phase5f_rehearsal.ps1` suppresses raw Docker/psql/pg_restore output in errors and reports; restore/verify failures write safe stage-based `status: failed` reports that overwrite any previous success report.
+2. **Storage security and artifact handling.**
+   - Documented exact Windows verification that the Docker Desktop/WSL VHDX backing storage is encrypted (disk image location discovery, elevated `manage-bde -status`/`Get-BitLockerVolume`, enable/move requirement), plus new `-Action storage-check` reporting VHDX paths and required verification commands.
+   - Docker setup no longer writes a password temp file (uses inherited `POSTGRES_PASSWORD` env cleared in `finally`). Python temporary empty `DOTENV_FILE` contains no secrets and is removed in `finally`.
+   - Output directories must be explicit and outside Git/workspace/cloud-synced folders, are created with restricted permissions, and production-copy restore/migration require operator encrypted-storage attestation (`-ConfirmEncryptedStorage` / `--confirm-encrypted-storage`). Audit artifacts/reports live only in that restricted output directory.
+3. **Fail-closed restore and environment safety.**
+   - Restore requires valid SHA-256 and expected source migration head; production-copy restore additionally requires encrypted-storage attestation and both source aggregate captures.
+   - Env-file path guard rejects everything except `backend\.env.rehearsal[.suffix]` (rejects `.env`, `.env.test`, arbitrary paths, including teardown deletion paths).
+   - Both PowerShell and Python verify local Docker context (`npipe://`/`unix:///var/run/docker.sock`, rejecting remote TCP/SSH), container identity labels, running state, exact internal-only network attachment, dedicated volume mount, proxy labels/loopback-only port, and target database before restore/migration; runner also verifies connected database identity.
+   - Failed/short-circuit restores cannot leave a prior success report: restore writes `status: started` first and overwrites with `status: failed` + safe `error.stage` on any failure; passed report only after checksum, environment, restore, migration-head, and preservation checks.
+4. **Production backup instructions corrected.**
+   - Uses Supabase-documented `sslmode=verify-full` with downloaded server root certificate mounted read-only (`PGSSLMODE=verify-full`, `PGSSLROOTCERT=/certs/<cert>`), Session pooler/direct connection, and hostname matching.
+   - Password handling wrapped in nested `try/finally` guarantees `PGPASSWORD` cleanup and `ZeroFreeBSTR` even on failed exports.
+   - Removed instructions to reset production passwords or change network restrictions; these require separate approval/coordination.
+   - Added source schema/extension/large-object validation queries; documented that `--schema=public` dumps exclude large objects (synthetic probe confirmed) and that public-schema application backup is distinct from complete disaster recovery.
+5. **Preservation verification added.**
+   - New `phase5f_rehearsal_preservation.py` (aggregate-only material table counts; 41 material business tables) plus `phase5f_source_aggregates.sql` for exact `table|count` source captures before/after dump. Restore compare requires stable source tables to match restored counts exactly and concurrent-source tables to fall within observed min/max; mismatch/missing fails; no rows/columns printed.
+   - Migration runner captures material counts before/after migration and fails on unexplained changes; expected changes are explained by matching applied migration SQL (`INSERT`/`DELETE`/`TRUNCATE` targeting the table) or canonical system-list seeding; new tables listed separately. Report documents counts are aggregate evidence only, not content proof; schema object counts are not data preservation proof.
+
+### Verification (targeted synthetic only)
+
+- `pytest test_phase5f_rehearsal_migrate.py -q`: **36 passed** (guards, env/output path restrictions, Docker identity validators, safe error redaction, audit stderr suppression, aggregate preservation comparisons).
+- Synthetic upgrade (121 -> 123): passed; preservation verified on 41 material tables, 0 expected/unexpected changes; audit exit 0 with manifest checksum; report schema v2 safe.
+- Synthetic dump/restore with mandatory SHA-256/head and source aggregates: status passed; preservation verified 41 tables (0 concurrent/mismatches); report includes verified checksum, migration head 123, object counts, extensions.
+- Failure tests: checksum mismatch, non-empty target, missing production encrypted-storage attestation, missing/wrong source metadata, and `.env` env-path attempt all failed closed; failed restore report overwrote previous success report with `status: failed` and safe stage, no raw output.
+- Isolation/storage: DB network internal (`Internal=true`), outbound TCP/DNS blocked in DB container, host access solely via loopback proxy; storage-check reports VHDX files and elevated verification command.
+- Disposable synthetic databases/dumps removed; `prod_rehearsal_test` left empty; `dba_postgres_test` untouched. No full local suite, Playwright, or broad scans run.
+
+### Changed files
+
+- `backend/scripts/phase5f_rehearsal_migrate.py`
+- `backend/scripts/phase5f_rehearsal_preservation.py` (new)
+- `backend/scripts/phase5f_source_aggregates.sql` (new)
+- `backend/scripts/phase5f_rehearsal.ps1`
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_rehearsal_migrate.py`
+- `backend/docs/PHASE5F_BACKUP_AND_REHEARSAL.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining limitations
+
+- Production backup/restore/migration still not performed; encryption of the Docker/WSL VHDX drive requires elevated operator verification (scripts record attestation only).
+- Apply/revert reconciliation tooling, decision-manifest tooling, schema hardening, and maintenance-window drain/replay remain future gated work.
+
 ## Phase 5F.1B.7 - Production Backup and Isolated Migration Rehearsal Preparation
 
 Status: bounded preparation checkpoint on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `a200205366a4130aeadb7e351b85e2857547beb2`); migration head remains **123** (no migrations added); no production access, production backup, production migration, deployment, merge, or production reconciliation was performed. Frontend, `dba_postgres_test`, QA data, `.env.test`, and development services were left unchanged.
