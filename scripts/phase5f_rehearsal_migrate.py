@@ -289,6 +289,45 @@ def validate_rehearsal_environment(env: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def resolve_storage_attestation(
+    *,
+    production_copy: bool,
+    confirm_encrypted_storage: bool,
+    confirm_unencrypted_storage_exception: bool,
+) -> dict[str, Any]:
+    """Require exactly one mutually exclusive storage attestation for prod copy."""
+    if confirm_encrypted_storage and confirm_unencrypted_storage_exception:
+        raise RehearsalGuardError(
+            "Storage attestation options are mutually exclusive: choose either "
+            "--confirm-encrypted-storage or --confirm-unencrypted-storage-exception, "
+            "not both."
+        )
+    if production_copy and not (
+        confirm_encrypted_storage or confirm_unencrypted_storage_exception
+    ):
+        raise RehearsalGuardError(
+            "Production-copy rehearsal requires exactly one storage acknowledgement: "
+            "--confirm-encrypted-storage after verifying the Docker Desktop/WSL VHDX "
+            "backing drive is encrypted, or --confirm-unencrypted-storage-exception "
+            "for the approved temporary unencrypted local-storage exception. The "
+            "output path must remain external/restricted; see "
+            "docs/PHASE5F_BACKUP_AND_REHEARSAL.md."
+        )
+    if confirm_encrypted_storage:
+        status = "encrypted_confirmed"
+    elif confirm_unencrypted_storage_exception:
+        status = "temporary_unencrypted_exception_approved"
+    else:
+        status = "not_attested_non_production_copy"
+    return {
+        "storage_encryption_confirmed_by_operator": bool(confirm_encrypted_storage),
+        "unencrypted_storage_exception_acknowledged_by_operator": bool(
+            confirm_unencrypted_storage_exception
+        ),
+        "storage_encryption_status": status,
+    }
+
+
 def _path_inside(child: Path, parent: Path) -> bool:
     try:
         child.relative_to(parent)
@@ -831,17 +870,16 @@ async def run_rehearsal_migrate(
     output_dir: Path,
     run_audit: bool,
     confirm_encrypted_storage: bool,
+    confirm_unencrypted_storage_exception: bool = False,
 ) -> tuple[dict[str, Any], Path]:
     values = load_rehearsal_env(env_file)
     target = validate_rehearsal_environment(values)
     production_copy = target["database"] == PRODUCTION_COPY_DATABASE
-    if production_copy and not confirm_encrypted_storage:
-        raise RehearsalGuardError(
-            "Production-copy rehearsal requires --confirm-encrypted-storage after "
-            "verifying the Docker Desktop/WSL VHDX backing drive is encrypted and "
-            "the output path is external/restricted; see "
-            "docs/PHASE5F_BACKUP_AND_REHEARSAL.md."
-        )
+    attestation = resolve_storage_attestation(
+        production_copy=production_copy,
+        confirm_encrypted_storage=confirm_encrypted_storage,
+        confirm_unencrypted_storage_exception=confirm_unencrypted_storage_exception,
+    )
     resolved_output_dir = validate_output_directory(
         output_dir, production_copy=production_copy
     )
@@ -856,11 +894,17 @@ async def run_rehearsal_migrate(
     overall_started = time.monotonic()
     report: dict[str, Any] = {
         "tool": "phase5f_rehearsal_migrate",
-        "schema_version": 2,
+        "schema_version": 3,
         "status": "running",
         "target": target,
         "env_file": str(env_file.expanduser().resolve()),
-        "storage_encryption_confirmed_by_operator": bool(confirm_encrypted_storage),
+        "storage_encryption_confirmed_by_operator": attestation[
+            "storage_encryption_confirmed_by_operator"
+        ],
+        "unencrypted_storage_exception_acknowledged_by_operator": attestation[
+            "unencrypted_storage_exception_acknowledged_by_operator"
+        ],
+        "storage_encryption_status": attestation["storage_encryption_status"],
         "runtime_verification": None,
         "started_at": started_at,
         "finished_at": None,
@@ -1033,12 +1077,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run the read-only reconciliation audit after migration reaches head 123.",
     )
-    parser.add_argument(
+    attestation = parser.add_mutually_exclusive_group()
+    attestation.add_argument(
         "--confirm-encrypted-storage",
         action="store_true",
         help=(
-            "Required for prod_rehearsal_test after verifying the Docker Desktop/WSL "
-            "VHDX backing drive is encrypted and output path is external/restricted."
+            "Mutually exclusive storage acknowledgement for prod_rehearsal_test after "
+            "verifying the Docker Desktop/WSL VHDX backing drive is encrypted."
+        ),
+    )
+    attestation.add_argument(
+        "--confirm-unencrypted-storage-exception",
+        action="store_true",
+        help=(
+            "Mutually exclusive acknowledgement of the approved temporary unencrypted "
+            "local-storage exception for prod_rehearsal_test; requires encrypted "
+            "storage acknowledgement otherwise."
         ),
     )
     return parser.parse_args(argv)
@@ -1055,6 +1109,9 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=output_dir,
                 run_audit=bool(args.run_audit),
                 confirm_encrypted_storage=bool(args.confirm_encrypted_storage),
+                confirm_unencrypted_storage_exception=bool(
+                    args.confirm_unencrypted_storage_exception
+                ),
             )
         )
     except RehearsalGuardError as exc:

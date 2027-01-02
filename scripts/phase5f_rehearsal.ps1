@@ -51,10 +51,23 @@ param(
 
     [switch]$ConfirmEncryptedStorage,
 
+    [switch]$ConfirmUnencryptedStorageException,
+
     [switch]$PurgeVolume
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($ConfirmEncryptedStorage -and $ConfirmUnencryptedStorageException) {
+    throw 'Storage attestation options are mutually exclusive: choose either -ConfirmEncryptedStorage or -ConfirmUnencryptedStorageException, not both.'
+}
+
+$StorageAttestationStatus = 'not_attested_non_production_copy'
+if ($ConfirmEncryptedStorage) {
+    $StorageAttestationStatus = 'encrypted_confirmed'
+} elseif ($ConfirmUnencryptedStorageException) {
+    $StorageAttestationStatus = 'temporary_unencrypted_exception_approved'
+}
 
 $ContainerName = 'dba_prod_rehearsal_test'
 $ProxyName = 'dba_prod_rehearsal_test_proxy'
@@ -554,7 +567,7 @@ function Invoke-Setup {
     Write-Output "Started stateless loopback proxy $ProxyName on 127.0.0.1:$Port (database container has no outbound route)."
     Write-Output "Wrote isolated rehearsal env file: $EnvFile (gitignored, ACL-restricted, local credentials only)."
     Write-Output 'Rehearsal runtime has no provider credentials and no application/worker processes.'
-    Write-Output 'Before restoring a production copy, verify Docker Desktop/WSL VHDX backing storage encryption and use -Action storage-check; see docs/PHASE5F_BACKUP_AND_REHEARSAL.md.'
+    Write-Output 'Before restoring a production copy, use -Action storage-check. Acknowledge encrypted storage with -ConfirmEncryptedStorage, or the approved temporary unencrypted local-storage exception with -ConfirmUnencryptedStorageException; see docs/PHASE5F_BACKUP_AND_REHEARSAL.md.'
 }
 
 function Invoke-Status {
@@ -629,6 +642,8 @@ function Invoke-Restore {
         database = $Database
         production_copy = $productionCopy
         storage_encryption_confirmed_by_operator = [bool]$ConfirmEncryptedStorage
+        unencrypted_storage_exception_acknowledged_by_operator = [bool]$ConfirmUnencryptedStorageException
+        storage_encryption_status = $StorageAttestationStatus
         output_directory = $resolvedOutputDir
         dump_file = $dumpName
         dump_bytes = $dumpBytes
@@ -654,8 +669,8 @@ function Invoke-Restore {
         if ($ExpectedMigrationHead -lt 1) {
             throw 'expected_source_migration_head_required'
         }
-        if ($productionCopy -and -not $ConfirmEncryptedStorage) {
-            throw 'encrypted_storage_attestation_required'
+        if ($productionCopy -and -not ($ConfirmEncryptedStorage -or $ConfirmUnencryptedStorageException)) {
+            throw 'storage_attestation_required'
         }
         if ($productionCopy) {
             if (-not $SourceAggregatesBeforePath -or -not $SourceAggregatesAfterPath) {
@@ -773,7 +788,7 @@ function Invoke-Restore {
 
         $report.status = 'passed'
         Write-JsonFile -Path $reportPath -Object $report
-        Write-Output "Restored dump into $Database on 127.0.0.1:$Port. status=passed migration_head=$($report.migration_head) tables=$($report.schema_objects.tables) indexes=$($report.schema_objects.indexes) constraints=$($report.schema_objects.constraints) sequences=$($report.schema_objects.sequences) triggers=$($report.schema_objects.triggers) functions=$($report.schema_objects.functions)"
+        Write-Output "Restored dump into $Database on 127.0.0.1:$Port. status=passed migration_head=$($report.migration_head) storage_mode=$StorageAttestationStatus tables=$($report.schema_objects.tables) indexes=$($report.schema_objects.indexes) constraints=$($report.schema_objects.constraints) sequences=$($report.schema_objects.sequences) triggers=$($report.schema_objects.triggers) functions=$($report.schema_objects.functions)"
         Write-Output "Restore report: $reportPath"
         if ($report.preservation) {
             Write-Output "Preservation: status=$($report.preservation.status) tables_checked=$($report.preservation.tables_checked) concurrent=$($report.preservation.concurrent_source_activity_count) mismatches=$($report.preservation.mismatches_count)"

@@ -1,5 +1,34 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.7 - Approved Temporary Unencrypted Local-Storage Exception
+
+Status: bounded change on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `2611da208b4e585154a97bce62ad25806ad82528`); migration head remains **123** (no migrations added); no production access/data/credentials, QA changes, merges, or deployments. Draft PR remains open for review.
+
+### Changes
+
+- Added explicit mutually exclusive operator acknowledgements for the approved temporary unencrypted local-storage exception for production backup/rehearsal on the home PC:
+  - PowerShell restore: `-ConfirmEncryptedStorage` OR `-ConfirmUnencryptedStorageException` (both refused; production-copy restore requires exactly one).
+  - Python migration runner: `--confirm-encrypted-storage` OR `--confirm-unencrypted-storage-exception` (argparse mutually exclusive group plus runner guard; production-copy migration requires exactly one).
+- Restore reports (`restore_report.json`) and migration rehearsal reports (`migration_rehearsal_report.json`, schema version 3) now record `storage_encryption_confirmed_by_operator`, `unencrypted_storage_exception_acknowledged_by_operator`, and `storage_encryption_status` (`encrypted_confirmed`, `temporary_unencrypted_exception_approved`, or `not_attested_non_production_copy` for synthetic-only runs).
+- All existing safeguards remain unchanged: restricted file permissions/ACL, explicit external restricted output directories outside Git/workspace/cloud sync, loopback-only proxy and internal Docker network isolation, Docker context/container/volume/network identity verification, credential protection/scrub, mandatory SHA-256 and expected migration head, source/restore and before/after migration aggregate preservation checks, safe error diagnostics, and failed-report overwrite semantics.
+- Updated backup/rehearsal documentation to use `C:\DBA-Backups\phase5f` and `C:\DBA-Rehearsal\outputs`, explain the mutually exclusive acknowledgements, and document post-reconciliation cleanup of the temporary production copy (`teardown -PurgeVolume`, removal of working dumps/artifacts) plus secure retention of any required recovery backup (encrypted external/removable media or approved encrypted archive, restricted ACL, recorded hash/location/retention, no indefinite unencrypted retention).
+
+### Verification (targeted synthetic only)
+
+- `pytest test_phase5f_rehearsal_migrate.py -q`: **38 passed** (adds mutually exclusive storage acknowledgement guard and CLI tests).
+- Synthetic migration runner with `--confirm-unencrypted-storage-exception`: status passed; report schema v3 records exception true, encrypted false, status `temporary_unencrypted_exception_approved`.
+- Synthetic restore with `-ConfirmUnencryptedStorageException`: status passed, migration head verified, preservation verified on 41 material tables; restore report records exception true and status `temporary_unencrypted_exception_approved`.
+- Passing both acknowledgement options is refused before any database work by both scripts (tested).
+- Disposable synthetic databases/dumps removed; `prod_rehearsal_test` left empty; `dba_postgres_test` untouched. No full local suite, Playwright, or broad scans run.
+
+### Changed files
+
+- `backend/scripts/phase5f_rehearsal_migrate.py`
+- `backend/scripts/phase5f_rehearsal.ps1`
+- `backend/test_phase5f_rehearsal_migrate.py`
+- `backend/docs/PHASE5F_BACKUP_AND_REHEARSAL.md`
+- `backend/docs/PHASE5F_PROGRESS.md`
+
 ## Phase 5F.1B.7 - Production-Data Safety Correction Pass
 
 Status: bounded safety correction on backend draft PR #121 (`feat/phase5f-reconciliation-audit-readiness`, baseline `d87b7fc0defe0a63fc2fbc853669997c0a984871`); migration head remains **123** (no migrations added); no production access/data/credentials, QA database changes, frontend changes, merges, or deployments. Draft PR remains open for review.

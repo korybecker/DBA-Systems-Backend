@@ -1,4 +1,4 @@
-# Phase 5F.1B.7 — Production Backup and Isolated Migration Rehearsal
+﻿# Phase 5F.1B.7 â€” Production Backup and Isolated Migration Rehearsal
 
 Operational procedure for manually backing up the production application
 database, restoring it into an isolated local rehearsal environment, migrating
@@ -12,6 +12,16 @@ Approved baseline facts and decisions:
   PITR assumption; manual verified backups are mandatory).
 - Backend hosting: **Render**. Frontend hosting: **Vercel**.
 - A production database copy may be restored on an isolated home Windows PC.
+- **Approved temporary unencrypted local-storage exception (home PC):** the
+  operator may use unencrypted local storage for this backup/rehearsal only by
+  explicitly acknowledging one mutually exclusive storage option: encrypted
+  storage confirmation OR the temporary unencrypted-storage exception. The
+  acknowledgement is recorded in restore and migration rehearsal reports.
+  Restricted permissions, external output directories, loopback-only access,
+  Docker isolation, credential protection, checksum verification, and
+  preservation checks remain mandatory and unchanged.
+- Standard local paths for this exception: `C:\DBA-Backups\phase5f` for backup
+  material and `C:\DBA-Rehearsal\outputs` for rehearsal/audit output.
 - Off-hours maintenance windows are acceptable.
 - Management reconciliation initially uses an exported worklist, not a new UI.
 - Schema hardening remains a separate post-reconciliation change.
@@ -53,7 +63,7 @@ its managed `extensions` schema and are not needed by the application code.
   application-owned schema outside `public`. If one exists, stop and obtain a
   revised backup plan; do not assume it is included.
 
-**Not included — requires separate disaster-recovery treatment:**
+**Not included â€” requires separate disaster-recovery treatment:**
 
 - Supabase-managed schemas (`auth`, `storage`, `realtime`, `vault`, `graphql`,
   `graphql_public`, `extensions`, `pgsodium`, etc.).
@@ -79,19 +89,19 @@ Perform these steps in the Supabase dashboard (no credentials or connection
 strings may be printed, pasted into logs, or saved in Git):
 
 1. Sign in at the Supabase dashboard and select the DBA Systems project.
-2. Confirm the PostgreSQL major version: **Project Settings (gear) → Database**
+2. Confirm the PostgreSQL major version: **Project Settings (gear) â†’ Database**
    (or **General**) shows the PostgreSQL version, or run
    `SHOW server_version;` in the **SQL Editor**. Record it. Use a `pg_dump`
    client whose major version is greater than or equal to the production server
    major version (`postgres:18` below; if production ever exceeds 18, use a
    matching newer client).
-3. Check **Database → Backups** and record what is shown. Do not rely on
+3. Check **Database â†’ Backups** and record what is shown. Do not rely on
    provider backups/PITR; the manual verified backup below is mandatory.
-4. Download the server root certificate: **Project Settings → Database → SSL
-   Configuration** (or the **Connect** dialog's SSL instructions) → **Download
+4. Download the server root certificate: **Project Settings â†’ Database â†’ SSL
+   Configuration** (or the **Connect** dialog's SSL instructions) â†’ **Download
    certificate**. Save the downloaded file (for example `prod-ca-2021.crt`; use
    the exact filename the dashboard provides) into a local certificate folder
-   such as `D:\DBA-Backups\phase5f\certs\`. This certificate is public, not a
+   such as `C:\DBA-Backups\phase5f\certs\`. This certificate is public, not a
    credential, but its path is mounted read-only into the export containers.
 5. In **SQL Editor**, run these read-only metadata queries (no customer rows
    are returned) and save the output in the backup manifest:
@@ -131,7 +141,7 @@ strings may be printed, pasted into logs, or saved in Git):
    database backup treatment (the public-schema dump does not include large
    objects).
 
-6. Obtain connection fields from the top bar **Connect → Connection string**:
+6. Obtain connection fields from the top bar **Connect â†’ Connection string**:
    - Use **Session pooler** (port 5432, IPv4-compatible) or **Direct** if the
      dashboard/network supports IPv4; do not use the **Transaction pooler**
      (port 6543) for `pg_dump`.
@@ -160,8 +170,8 @@ Encryption). Verifying only the exported dump location is insufficient.
 
 Exact Windows verification steps:
 
-1. Locate the Docker Desktop disk image location: Docker Desktop **Settings →
-   Resources → Advanced → Disk image location**, or run:
+1. Locate the Docker Desktop disk image location: Docker Desktop **Settings â†’
+   Resources â†’ Advanced â†’ Disk image location**, or run:
 
    ```powershell
    & backend\scripts\phase5f_rehearsal.ps1 -Action storage-check
@@ -195,33 +205,47 @@ Exact Windows verification steps:
    ```
 
    Non-elevated PowerShell can report access denied; that is not verification
-   success. Also check Windows **Settings → Privacy & security → Device
+   success. Also check Windows **Settings â†’ Privacy & security â†’ Device
    encryption** for the same drive.
 
-3. If the drive is not encrypted: enable BitLocker/device encryption for the
-   drive, or move Docker Desktop **Settings → Resources → Advanced → Disk
+3. If the drive is not encrypted: either enable BitLocker/device encryption for
+   the drive, or move Docker Desktop **Settings -> Resources -> Advanced -> Disk
    image location** to an encrypted local volume, apply and restart Docker
    Desktop, then repeat step 1-2 and confirm the new VHDX path is on the
-   encrypted drive. Do not restore a production copy until this is confirmed.
+   encrypted drive. Alternatively, the approved temporary unencrypted
+   local-storage exception may be used only by passing the explicit exception
+   acknowledgement; record and limit its duration, and clean up per section 8.
 
 4. The manual dump, certificate, source aggregate captures, audit artifacts,
-   and rehearsal reports must also be stored on an encrypted local volume,
-   outside Git repositories and cloud-synchronized folders (OneDrive, Dropbox,
-   Google Drive, iCloud Drive). Restrict directory access:
+   and rehearsal reports must be stored on an encrypted local volume when
+   possible, outside Git repositories and cloud-synchronized folders (OneDrive,
+   Dropbox, Google Drive, iCloud Drive). Under the approved temporary
+   unencrypted exception, they may be stored on the local drive with the same
+   external/restricted requirements, but must be cleaned up or securely retained
+   after reconciliation (section 8). Restrict directory access:
 
    ```powershell
-   $BackupRoot = 'D:\DBA-Backups\phase5f'
+   $BackupRoot = 'C:\DBA-Backups\phase5f'
    New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
    icacls $BackupRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" "SYSTEM:(OI)(CI)F"
    ```
 
    Scripts validate the output directory is explicit, outside Git/workspace and
    cloud-synced folders, create it, and restrict NTFS permissions. For
-   production-copy runs the operator must pass
-   `-ConfirmEncryptedStorage` (PowerShell restore) or
-   `--confirm-encrypted-storage` (Python migration runner) only after
-   completing this storage verification. The attestation is recorded in the
-   report; it is not a substitute for actually verifying encryption.
+   production-copy runs the operator must pass exactly one mutually exclusive
+   storage acknowledgement:
+   - `-ConfirmEncryptedStorage` (PowerShell restore) or
+     `--confirm-encrypted-storage` (Python migration runner) after verifying
+     the VHDX backing drive is encrypted; OR
+   - `-ConfirmUnencryptedStorageException` (PowerShell restore) or
+     `--confirm-unencrypted-storage-exception` (Python migration runner) to
+     acknowledge the approved temporary unencrypted local-storage exception.
+
+   Passing both options is refused. The acknowledgement, including
+   `unencrypted_storage_exception_acknowledged_by_operator` and
+   `storage_encryption_status`, is recorded in the restore report and migration
+   rehearsal report. It is not a substitute for verifying storage or keeping
+   restricted permissions.
 
 **Temporary files and audit artifacts:** setup passes the random local DB
 password to Docker via an inherited environment variable cleared in `finally`
@@ -247,7 +271,7 @@ docker run --rm postgres:18 pg_restore --version
 Set non-secret fields (values from section 2; never include the password):
 
 ```powershell
-$BackupRoot = 'D:\DBA-Backups\phase5f'
+$BackupRoot = 'C:\DBA-Backups\phase5f'
 $CertDir = Join-Path $BackupRoot 'certs'
 $CertFile = 'prod-ca-2021.crt'   # replace with the exact downloaded certificate filename
 $SqlDir = Join-Path (Get-Location) 'backend\scripts'
@@ -436,26 +460,35 @@ silently use an older major client than production.
 
 ## 6. Restore the production dump locally
 
-Prerequisites: setup completed; `prod_rehearsal_test` is empty; Docker/WSL
-VHDX backing storage encryption verified (section 3) and audit/backup paths are
-on the encrypted local volume outside Git/cloud sync; dump SHA-256 matches the
-manifest; source aggregate captures exist.
+Prerequisites: setup completed; `prod_rehearsal_test` is empty; storage
+verification (section 3) completed and the applicable acknowledgement chosen
+(encrypted confirmation or the approved temporary unencrypted-storage
+exception); audit/backup paths are external/restricted outside Git/cloud sync;
+dump SHA-256 matches the manifest; source aggregate captures exist.
 
 `-ExpectedSha256` and `-ExpectedMigrationHead` are **mandatory**. For
-`prod_rehearsal_test`, `-ConfirmEncryptedStorage` and both source aggregate
-capture files are also mandatory. `-OutputDir` is always explicit and must be
-outside the workspace/Git/cloud-synced folders.
+`prod_rehearsal_test`, exactly one of `-ConfirmEncryptedStorage` or
+`-ConfirmUnencryptedStorageException` is mandatory (mutually exclusive), and
+both source aggregate capture files are also mandatory. `-OutputDir` is always
+explicit and must be outside the workspace/Git/cloud-synced folders.
 
 ```powershell
 & backend\scripts\phase5f_rehearsal.ps1 -Action restore `
-  -DumpPath 'D:\DBA-Backups\phase5f\<stamp>\prod_app_<stamp>.dump' `
+  -DumpPath 'C:\DBA-Backups\phase5f\<stamp>\prod_app_<stamp>.dump' `
   -ExpectedSha256 '<sha256-from-backup_manifest>' `
   -ExpectedMigrationHead <source-migration-head-from-SQL-query> `
-  -SourceAggregatesBeforePath 'D:\DBA-Backups\phase5f\<stamp>\source_aggregates_before_<stamp>.txt' `
-  -SourceAggregatesAfterPath 'D:\DBA-Backups\phase5f\<stamp>\source_aggregates_after_<stamp>.txt' `
-  -ConfirmEncryptedStorage `
-  -OutputDir 'D:\DBA-Rehearsal\outputs'
+  -SourceAggregatesBeforePath 'C:\DBA-Backups\phase5f\<stamp>\source_aggregates_before_<stamp>.txt' `
+  -SourceAggregatesAfterPath 'C:\DBA-Backups\phase5f\<stamp>\source_aggregates_after_<stamp>.txt' `
+  -ConfirmUnencryptedStorageException `
+  -OutputDir 'C:\DBA-Rehearsal\outputs'
 ```
+
+Substitute `-ConfirmEncryptedStorage` for `-ConfirmUnencryptedStorageException`
+when the Docker/WSL backing drive is verified encrypted. Passing both is
+refused. The choice is recorded in `restore_report.json` as
+`storage_encryption_confirmed_by_operator`,
+`unencrypted_storage_exception_acknowledged_by_operator`, and
+`storage_encryption_status`.
 
 Restore behaviour:
 
@@ -487,23 +520,30 @@ non-empty rehearsal database.
 ## 7. Migration-only rehearsal and reconciliation audit
 
 Run the canonical migration path without the application, with an explicit
-external restricted output directory and encrypted-storage attestation for
-production-copy runs:
+external restricted output directory and exactly one mutually exclusive
+storage acknowledgement for production-copy runs:
 
 ```powershell
 & backend\venv\Scripts\python.exe backend\scripts\phase5f_rehearsal_migrate.py `
   --env-file backend\.env.rehearsal `
-  --output-dir 'D:\DBA-Rehearsal\outputs' `
-  --confirm-encrypted-storage `
+  --output-dir 'C:\DBA-Rehearsal\outputs' `
+  --confirm-unencrypted-storage-exception `
   --run-audit
 ```
+
+Use `--confirm-encrypted-storage` instead of
+`--confirm-unencrypted-storage-exception` when the Docker/WSL backing drive is
+verified encrypted. Passing both is refused by argparse and the runner guard.
 
 Important safety changes:
 
 - `--output-dir` is required, must be outside Git/workspace and cloud-synced
   folders, and is created with restricted permissions (NTFS ACL on Windows).
-  For `prod_rehearsal_test`, `--confirm-encrypted-storage` is required and is
-  recorded in the report.
+  For `prod_rehearsal_test`, exactly one of `--confirm-encrypted-storage` or
+  `--confirm-unencrypted-storage-exception` is required; the choice is recorded
+  in the report (`storage_encryption_confirmed_by_operator`,
+  `unencrypted_storage_exception_acknowledged_by_operator`,
+  `storage_encryption_status`).
 - Before connecting, the runner verifies the local Docker context endpoint,
   database container identity/running/labels, internal-only network, dedicated
   volume, proxy labels/loopback-only port, and target database identity.
@@ -529,8 +569,9 @@ Important safety changes:
   with `INSERT`/`DELETE`/`TRUNCATE` or when canonical system-list seeding added
   missing lists; unexplained changes fail the rehearsal. This accounts for
   legitimate legacy migrations while flagging unexpected data loss.
-- Report schema version 2 adds runtime verification metadata, storage
-  attestation, material preservation results, and safe diagnostics. `--run-audit`
+- Report schema version 3 adds runtime verification metadata, mutually
+  exclusive storage-encryption or temporary-exception acknowledgement, material
+  preservation results, and safe diagnostics. `--run-audit`
   runs the existing read-only reconciliation audit in a minimal safe
   subprocess environment and records exit code, manifest path/checksum/counts;
   audit artifacts are written under `<OutputDir>\reconciliation_audit\`.
@@ -542,8 +583,9 @@ Important safety changes:
 Synthetic validation performed in the safety-correction checkpoint (disposable
 databases only; never production data):
 
-- Targeted unit tests: 36 passed (guard/env/path/Docker identity/error
-  sanitization/preservation/audit redaction).
+- Targeted unit tests: 38 passed (guard/env/path/Docker identity/error
+  sanitization/preservation/audit redaction, plus mutually exclusive storage
+  acknowledgement validation).
 - Synthetic upgrade at head 121 -> 123: status passed, preservation verified on
   41 material tables with 0 unexpected changes, audit exit 0 with manifest
   checksum.
@@ -551,9 +593,15 @@ databases only; never production data):
   aggregate preservation comparison verified 41 tables (0 mismatches, 0
   concurrent), restore report `status: passed`.
 - Failure-mode tests: checksum mismatch, non-empty target, missing production
-  encrypted-storage attestation, and env-file path `.env` each failed closed;
-  failed restore reports overwrote the previous success report with
-  `status: failed` and a safe `error.stage`, with no raw output.
+  storage acknowledgement, passing both storage acknowledgement options, and
+  env-file path `.env` each failed closed; failed restore reports overwrote the
+  previous success report with `status: failed` and a safe `error.stage`, with
+  no raw output.
+- Exception-path tests: synthetic migration and synthetic restore with explicit
+  unencrypted-storage exception acknowledgement passed and recorded
+  `unencrypted_storage_exception_acknowledged_by_operator: true` and
+  `storage_encryption_status: temporary_unencrypted_exception_approved` in
+  reports; both-options requests were refused before any database work.
 - Isolation/storage checks: DB network `Internal=true`, outbound TCP/DNS blocked
   in DB container, host access only via loopback proxy; storage-check reports
   VHDX backing files and the drive requiring elevated BitLocker verification.
@@ -610,6 +658,40 @@ databases only; never production data):
   edit `_migrations`.
 - Corrupted/missing backup: use the previous verified backup; never modify the
   archive to skip checks.
+
+**Cleanup after reconciliation and secure retention of recovery backups**
+
+- After reconciliation validation is complete and evidence is archived, destroy
+  the temporary production copy on the home PC:
+
+  ```powershell
+  & backend\scripts\phase5f_rehearsal.ps1 -Action teardown -PurgeVolume
+  docker ps -a --format '{{.Names}}'
+  docker volume ls --format '{{.Name}}'
+  ```
+
+  This removes the rehearsal database/proxy containers, dedicated
+  `dba_prod_rehearsal_test_pgdata` volume, rehearsal networks, and the validated
+  `backend\.env.rehearsal` file. Confirm no rehearsal container or volume
+  remains and that `dba_postgres_test` was not touched.
+- Delete temporary local copies of production data under
+  `C:\DBA-Backups\phase5f` and `C:\DBA-Rehearsal\outputs` that are not required
+  for recovery or approved audit retention: working dumps, source aggregate
+  captures, restore/verify/preservation reports, reconciliation audit artifacts/
+  worklists, and helper/extraction files. Do not leave production data in
+  recycle bins, temp folders, cloud-synced folders, or other working copies.
+- If retention policy requires keeping a recovery backup, retain only the
+  minimum required verified backup plus its manifest, SHA-256, and TOC in an
+  approved secure location: preferably encrypted external/removable media or an
+  approved encrypted archive (for example 7-Zip AES-256 or GPG) with the
+  passphrase stored separately from the backup, and NTFS permissions restricted
+  to the current user and SYSTEM. Record the retained backup's location, hash,
+  date, and retention deadline, and review/delete it on schedule.
+- The approved temporary unencrypted-storage exception does not authorize
+  indefinite retention on the home PC. After reconciliation, keep only the
+  securely retained recovery backup required by policy and purge all other
+  production-copy data; record cleanup completion (date, operator, removed
+  containers/volumes/paths, retained backup hash/location) in change evidence.
 
 **Production recovery from a manual backup (outline)**
 
@@ -680,4 +762,7 @@ on dump size and manual restore; rehearse locally to measure it.
   and confirm client compatibility before export.
 - BitLocker verification requires an elevated PowerShell/GUI check by the
   operator; the scripts record attestation but cannot verify encryption without
-  administrator access.
+  administrator access. The approved temporary unencrypted-storage exception is
+  recorded explicitly in restore and migration reports and requires post-
+  reconciliation cleanup and secure retention of any required recovery backups
+  per section 8.

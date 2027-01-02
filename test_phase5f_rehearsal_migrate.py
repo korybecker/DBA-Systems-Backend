@@ -1,4 +1,4 @@
-"""
+﻿"""
 backend/test_phase5f_rehearsal_migrate.py
 
 Targeted unit tests for the Phase 5F.1B.7 migration-only rehearsal runner and
@@ -28,6 +28,8 @@ from scripts.phase5f_rehearsal_migrate import (
     _run_reconciliation_audit,
     _sanitize_error,
     expected_migration_versions,
+    parse_args,
+    resolve_storage_attestation,
     load_rehearsal_env,
     sanitize_postgres_diagnostic,
     validate_local_docker_endpoint,
@@ -244,6 +246,75 @@ def test_postgres_diagnostic_keeps_only_sqlstate_and_safe_identifiers():
     assert "table_name" not in sanitized
     assert "constraint_name" not in sanitized
     assert "alice" not in json.dumps(sanitized)
+
+
+def test_storage_attestation_requires_exactly_one_mutually_exclusive_option():
+    with pytest.raises(RehearsalGuardError):
+        resolve_storage_attestation(
+            production_copy=True,
+            confirm_encrypted_storage=False,
+            confirm_unencrypted_storage_exception=False,
+        )
+    with pytest.raises(RehearsalGuardError):
+        resolve_storage_attestation(
+            production_copy=True,
+            confirm_encrypted_storage=True,
+            confirm_unencrypted_storage_exception=True,
+        )
+    with pytest.raises(RehearsalGuardError):
+        resolve_storage_attestation(
+            production_copy=False,
+            confirm_encrypted_storage=True,
+            confirm_unencrypted_storage_exception=True,
+        )
+
+    encrypted = resolve_storage_attestation(
+        production_copy=True,
+        confirm_encrypted_storage=True,
+        confirm_unencrypted_storage_exception=False,
+    )
+    assert encrypted == {
+        "storage_encryption_confirmed_by_operator": True,
+        "unencrypted_storage_exception_acknowledged_by_operator": False,
+        "storage_encryption_status": "encrypted_confirmed",
+    }
+    exception = resolve_storage_attestation(
+        production_copy=True,
+        confirm_encrypted_storage=False,
+        confirm_unencrypted_storage_exception=True,
+    )
+    assert exception == {
+        "storage_encryption_confirmed_by_operator": False,
+        "unencrypted_storage_exception_acknowledged_by_operator": True,
+        "storage_encryption_status": "temporary_unencrypted_exception_approved",
+    }
+    synthetic = resolve_storage_attestation(
+        production_copy=False,
+        confirm_encrypted_storage=False,
+        confirm_unencrypted_storage_exception=False,
+    )
+    assert synthetic["storage_encryption_status"] == "not_attested_non_production_copy"
+
+
+def test_cli_storage_acknowledgement_flags_are_mutually_exclusive():
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                "--output-dir",
+                "unused_output_never_created",
+                "--confirm-encrypted-storage",
+                "--confirm-unencrypted-storage-exception",
+            ]
+        )
+    parsed = parse_args(
+        [
+            "--output-dir",
+            "unused_output_never_created",
+            "--confirm-unencrypted-storage-exception",
+        ]
+    )
+    assert parsed.confirm_unencrypted_storage_exception is True
+    assert parsed.confirm_encrypted_storage is False
 
 
 def test_output_directory_rejects_repo_workspace_cloud_and_accepts_external(tmp_path: Path):
