@@ -1,5 +1,50 @@
 # Phase 5F - Progress
 
+## Phase 5F.1B.6 — Reconciliation Audit Readiness
+
+Status: implemented and ready for independent review on a new backend draft branch stacked on `feat/phase5f-organization-cleanup`, from approved baseline `aed8017e84440e972d52359d81579a3f925a8d23` (PR #120); frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123** (no migrations added); PRs remain open/unmerged; no production access, reconciliation writes, ownership assignments, owner designations, apply/revert implementation, frontend changes, merges, or deployments.
+
+### Findings and dispositions
+
+1. **Extended audit coverage gaps closed.**
+   - The read-only reconciliation audit now fingerprints and reports preservation/reference coverage for report subscriptions and legacy organization daily briefing recipients; communication suppressions, consents, revocation history, protected provenance and governance provenance tables; deal receipts, expenses, deal events, handoff events, task events, collaborators, assignment agreements, readiness items and marketing cycles; calendar reschedule history; communication obligation events; and SMS conversation assignment history.
+   - Manifest schema version is now **2** with an `extended_coverage` section while preserving existing proposal and ambiguity semantics. Deterministic per-table fingerprints and `record_totals` cover every new table; orphan organization and parent-reference checks cover the applicable new tables.
+   - Legitimate global report defaults, global suppressions, excluded demo/training scopes, legacy revocation rows without immutable operator evidence, legacy unbound grants, and retired daily-briefing configuration are distinguished from integrity issues and preserved for review.
+   - Historical recording actors, revokers and assignees are labeled as historical references, never as current responsible owners; no automatic attribution proposals or historical rewrites were added.
+2. **Audit safety and redaction.**
+   - Database-enforced read-only execution remains intact; repeated audits produce deterministic manifests and leave the database fingerprint unchanged.
+   - New anomaly checks use aggregate/statistics SQL and set-based queries returning only matching anomalies, avoiding per-record query loops and unbounded loading of large event/audit tables.
+   - Manifest findings/counts redact recipient addresses, suppression/consent address keys, expense names/vendors/notes, receipt amounts, agreement payloads/provider responses, governance audit payload/evidence/reason text, and raw evidence notes.
+3. **Management decision contract and production runbook documented.**
+   - Added versioned contract `5f-reconciliation-decision-manifest/v1` in `backend/docs/PHASE5F_RECONCILIATION_READINESS.md`, bound to audit checksum, target database fingerprint, migration head, and individual proposal/ambiguity identifiers.
+   - Documented approve/reject/defer with reviewer identity, authorized role, mandatory rationale, timestamp and change-ticket reference; documented blocking material issues versus explicitly deferrable harmless historical ambiguities.
+   - Documented that a checksum alone does not authenticate management approval and specified independent approval-verification requirements for future apply tooling. Documented the required production sequence from authorized read-only audit through verified decisions, backup/PITR restore rehearsal, finding-specific controlled apply/revert tooling, isolated restored-database dry-run, approved reconciliation window, post-reconciliation validation, and separate audit-gated organization schema hardening. No provider, production operator, or production finding was assumed or invented; no apply/revert execution was implemented.
+
+### Reproduction and regression evidence
+
+- Added focused synthetic real-PostgreSQL regression fixtures covering all newly identified domains, including report subscriptions/legacy daily briefing recipients, suppressions/consents/protected provenance/revocation history/governance provenance, deal receipts/expenses/events/handoffs/tasks/collaborators/agreements/readiness/cycles, calendar reschedule history, communication obligation events, and SMS assignment history. Tests assert positive controls, reference/orphan findings, lifecycle/financial consistency findings, failure to convert historical actors into ownership proposals, redaction of secret recipient/address/financial/evidence tokens, deterministic repeat manifests, unchanged database state, and material-change fingerprint sensitivity across every newly covered table.
+- `pytest test_phase5f_reconciliation_audit.py -q`: **11 passed** (9 prior + 2 new comprehensive real-PostgreSQL regression tests).
+- Focused Semgrep scan on `scripts/phase5f_reconciliation_audit.py`: **0 findings**.
+- Existing proposals and ambiguity classifications retained their approved semantics; no ownership or reference rewrite proposals were added for newly covered domains.
+
+### Changed files
+
+- `backend/scripts/phase5f_reconciliation_audit.py`
+- `backend/test_phase5f_reconciliation_audit.py`
+- `backend/docs/PHASE5F_RECONCILIATION_READINESS.md` (new)
+- `backend/docs/PHASE5F_PROGRESS.md`
+
+### Remaining material limitations
+
+- Production read-only audit execution has not been run; no production findings exist in this checkpoint.
+- Decision-manifest verification/signing tooling, backup/PITR restore rehearsal, and controlled apply/revert tooling are future gated work designed against actual production findings; management decision contract is documentation only.
+- Legacy historical ambiguities are reported for management review; no automatic attribution, ownership assignment, or historical rewrite was performed.
+- Full-suite verification is delegated to GitHub Actions at the final pushed draft PR head; local verification was limited to the reconciliation audit suite.
+
+### Delivery verification
+
+Final implementation commit SHA, exact required GitHub Actions results at that final SHA, and draft PR URL are reported in the delivery report for this push.
+
 ## Phase 5F.1B.5 — Proposal-Integrity Correction Pass
 
 Status: final narrowly bounded correction on backend branch `feat/phase5f-organization-cleanup` (existing draft PR #120) from baseline `8602781d9fb7649b558779fcc0945e7133d3a547`; frontend PR #121 unchanged at `262a4b7d9ae3b8e96d28142469d4bffefdec1c48`; migration head remains **123**; both PRs open/unmerged; no production access, data writes, ownership assignments, migrations, frontend changes, new UI, wider runtime authorization refactors, merges, deploys, or subsequent-phase work.

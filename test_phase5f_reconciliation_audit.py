@@ -2762,3 +2762,1046 @@ def test_existing_org_operator_parent_and_sms_commitment_reference_consistency()
             await conn.close()
 
     _run(run())
+
+
+class _AuditReadinessFixture:
+    """Synthetic real-PostgreSQL fixture covering Phase 5F.1B.6 audit domains."""
+
+    EXTENDED_FINGERPRINT_TABLES = (
+        "report_subscriptions",
+        "communication_suppressions",
+        "communication_consents",
+        "system_owner_designations",
+        "global_suppression_grants",
+        "governance_audit_log",
+        "deal_receipts",
+        "expense_items",
+        "deal_events",
+        "deal_handoff_events",
+        "deal_task_events",
+        "deal_collaborators",
+        "deal_assignment_agreements",
+        "deal_readiness_items",
+        "deal_marketing_cycles",
+        "event_reschedule_history",
+        "communication_obligation_events",
+        "sms_conversation_assignment_history",
+    )
+
+    def __init__(self, conn, tag: str):
+        self.conn = conn
+        self.tag = tag
+        self.org_id = f"org-5f6-{tag}"
+        self.org2_id = f"org-5f6b-{tag}"
+        self.op_id = f"op-5f6-{tag}"
+        self.op_org2_id = f"op-5f6b-{tag}"
+        self.op_delegate_id = f"op-5f6c-{tag}"
+        self.missing_op_id = f"op-5f6-missing-{tag}"
+        self.ids: dict[str, str] = {}
+        self.audit_log_ids: list[str] = []
+        self.secret_tokens: list[str] = [
+            f"recipient-secret-{tag}@example.test",
+            f"address-secret-{tag}@example.test",
+            f"address-secret-global-{tag}@example.test",
+            f"legacy-secret-{tag}@example.test",
+            f"SecretVendor-{tag}",
+            f"SecretExpenseName-{tag}",
+            "1987654321",
+            f"secret-governance-reason-{tag}",
+        ]
+
+    def _id(self, name: str) -> str:
+        value = f"{name}-{self.tag}"
+        self.ids[name] = value
+        return value
+
+    async def setup(self) -> None:
+        conn = self.conn
+        await _insert_org(conn, self.org_id)
+        await _insert_org(conn, self.org2_id)
+        await conn.execute(
+            "UPDATE organizations SET daily_briefing_emails = $1 WHERE id = $2",
+            f"{self.secret_tokens[3]},second-{self.tag}@example.test",
+            self.org2_id,
+        )
+        await _insert_operator(conn, self.op_id, f"recon-5f6-{self.tag}", self.org_id)
+        await _insert_operator(
+            conn, self.op_org2_id, f"recon-5f6b-{self.tag}", self.org2_id
+        )
+        await _insert_operator(
+            conn, self.op_delegate_id, f"recon-5f6c-{self.tag}", self.org_id
+        )
+
+        buyer1 = self._id("buyer-org1")
+        buyer2 = self._id("buyer-org2")
+        await _insert_buyer(conn, buyer1, org_id=self.org_id, full_name="Audit Buyer")
+        await _insert_buyer(conn, buyer2, org_id=self.org2_id, full_name="Other Buyer")
+        lead1 = self._id("lead-org1")
+        lead2 = self._id("lead-org2")
+        await _insert_lead(
+            conn, lead1, org_id=self.org_id, address="1 Audit Way",
+            kanban_stage="Prospect",
+        )
+        await _insert_lead(
+            conn, lead2, org_id=self.org2_id, address="2 Audit Way",
+            kanban_stage="Prospect",
+        )
+
+        async def insert_deal(name: str, org_id: str, lead_id: str, op_id: str) -> str:
+            deal_id = self._id(name)
+            await conn.execute(
+                """
+                INSERT INTO deals (
+                    id, organization_id, lead_id, stage, created_by_operator_id,
+                    updated_by_operator_id, acquisition_purchase_price_cents,
+                    buyer_assignment_price_cents, assignment_buyer_id,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,'assignment_pending',$4,$4,5000000,7000000,
+                          NULL,$5,$5)
+                """,
+                deal_id, org_id, lead_id, op_id, NOW,
+            )
+            return deal_id
+
+        deal1 = await insert_deal("deal-org1", self.org_id, lead1, self.op_id)
+        deal2 = await insert_deal("deal-org2", self.org2_id, lead2, self.op_org2_id)
+
+        event1 = self._id("event-org1")
+        await _insert_event(
+            conn, event1, org_id=self.org_id, buyer_id=buyer1,
+            assigned_operator_id=self.op_id,
+        )
+        obligation1 = self._id("obligation-org1")
+        await _insert_communication_obligation(conn, obligation1, self.org_id, buyer1)
+        conversation1 = self._id("conversation-org1")
+        await conn.execute(
+            """
+            INSERT INTO sms_conversations (
+                id, organization_id, entity_kind, entity_id, contact_phone,
+                status, last_message_at, created_at
+            ) VALUES ($1,$2,'buyer',$3,$4,'open',$5,$5)
+            """,
+            conversation1, self.org_id, buyer1,
+            f"+1615570{abs(hash(conversation1)) % 10000:04d}", NOW,
+        )
+
+        handoff1 = self._id("handoff-org1")
+        await conn.execute(
+            """
+            INSERT INTO deal_handoffs (
+                id, organization_id, deal_id, lead_id, department, status,
+                created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'dispositions','pending',$5,$5)
+            """,
+            handoff1, self.org_id, deal1, lead1, NOW,
+        )
+        task1 = self._id("task-org1")
+        task_other = self._id("task-org2")
+        for task_id, org_id, deal_id, lead_id in (
+            (task1, self.org_id, deal1, lead1),
+            (task_other, self.org2_id, deal2, lead2),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_tasks (
+                    id, organization_id, deal_id, lead_id, task_type, title,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,'other','Audit task',$5,$5)
+                """,
+                task_id, org_id, deal_id, lead_id, NOW,
+            )
+
+        # Report subscriptions + legacy organization daily briefing recipients.
+        valid_subscription = self._id("report-valid")
+        await conn.execute(
+            """
+            INSERT INTO report_subscriptions (
+                id, organization_id, report_type, schedule, recipients_json,
+                enabled, created_at, updated_at
+            ) VALUES ($1,$2,'daily_briefing','daily',$3,1,$4,$4)
+            """,
+            valid_subscription, self.org_id,
+            json.dumps([self.secret_tokens[0]]), NOW,
+        )
+        invalid_subscription = self._id("report-invalid")
+        await conn.execute(
+            """
+            INSERT INTO report_subscriptions (
+                id, organization_id, report_type, schedule, recipients_json,
+                enabled, created_at, updated_at
+            ) VALUES ($1,$2,'weekly_team_performance','monthly','not-json',1,$3,$3)
+            """,
+            invalid_subscription, self.org_id, NOW,
+        )
+        for index in (1, 2):
+            await conn.execute(
+                """
+                INSERT INTO report_subscriptions (
+                    id, organization_id, report_type, schedule,
+                    recipients_json, enabled, created_at, updated_at
+                ) VALUES ($1,NULL,'daily_briefing','daily','[]',0,$2,$2)
+                """,
+                self._id(f"report-global-{index}"), NOW,
+            )
+
+        # Communication suppressions, consents, governance provenance.
+        suppression_active = self._id("suppression-active")
+        await conn.execute(
+            """
+            INSERT INTO communication_suppressions (
+                id, organization_id, channel, scope, address_key, reason,
+                source, created_at
+            ) VALUES ($1,$2,'email','all',$3,'recipient opt out',
+                      'email_unsubscribe',$4)
+            """,
+            suppression_active, self.org_id, self.secret_tokens[1], NOW,
+        )
+        suppression_revoked = self._id("suppression-revoked")
+        await conn.execute(
+            """
+            INSERT INTO communication_suppressions (
+                id, organization_id, channel, scope, address_key, reason,
+                source, created_at, revoked_at, revoked_by,
+                revoked_by_operator_id, revocation_reason
+            ) VALUES ($1,$2,'email','all',$3,'manual dnc','admin_manual',$4,
+                      $4,'Legacy Actor',$5,'audit test revoke')
+            """,
+            suppression_revoked, self.org_id, self.secret_tokens[1], NOW,
+            self.op_org2_id,
+        )
+        legacy_revoked = self._id("suppression-legacy-revoked")
+        await conn.execute(
+            """
+            INSERT INTO communication_suppressions (
+                id, organization_id, channel, scope, address_key, reason,
+                source, created_at, revoked_at, revoked_by
+            ) VALUES ($1,$2,'email','all',$3,'unsubscribe',
+                      'email_unsubscribe',$4,$4,'Legacy Actor')
+            """,
+            legacy_revoked, self.org_id, self.secret_tokens[1], NOW,
+        )
+        global_suppression = self._id("suppression-global-missing-source")
+        await conn.execute(
+            """
+            INSERT INTO communication_suppressions (
+                id, organization_id, channel, scope, address_key, reason,
+                source, source_entity_type, source_entity_id, created_at
+            ) VALUES ($1,NULL,'email','all',$2,'old opt out',
+                      'legacy_backfill','buyer',$3,$4)
+            """,
+            global_suppression, self.secret_tokens[2],
+            self._id("buyer-missing-source"), NOW,
+        )
+        consent_valid = self._id("consent-valid")
+        await conn.execute(
+            """
+            INSERT INTO communication_consents (
+                id, organization_id, channel, address_key, status, source,
+                entity_type, entity_id, granted_at, created_at
+            ) VALUES ($1,$2,'sms',$3,'granted','web_form','buyer',$4,$5,$5)
+            """,
+            consent_valid, self.org_id, self.secret_tokens[1], buyer1, NOW,
+        )
+        consent_inconsistent = self._id("consent-inconsistent")
+        await conn.execute(
+            """
+            INSERT INTO communication_consents (
+                id, organization_id, channel, address_key, status, source,
+                granted_at, created_at
+            ) VALUES ($1,$2,'sms',$3,'revoked','legacy',$4,$4)
+            """,
+            consent_inconsistent, self.org_id, self.secret_tokens[1], NOW,
+        )
+        consent_cross_entity = self._id("consent-cross-entity")
+        await conn.execute(
+            """
+            INSERT INTO communication_consents (
+                id, organization_id, channel, address_key, status, source,
+                entity_type, entity_id, granted_at, created_at
+            ) VALUES ($1,$2,'sms',$3,'granted','legacy','buyer',$4,$5,$5)
+            """,
+            consent_cross_entity, self.org_id, self.secret_tokens[1], buyer2, NOW,
+        )
+
+        designation1 = self._id("designation-owner1")
+        designation2 = self._id("designation-owner2")
+        for designation_id, op_id in (
+            (designation1, self.op_id),
+            (designation2, self.op_org2_id),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO system_owner_designations (
+                    id, operator_id, operator_identity, designated_by_identity,
+                    designated_at, reason
+                ) VALUES ($1,$2,$3,'admin-audit',$4,$5)
+                """,
+                designation_id, op_id, f"owner-{designation_id}",
+                NOW, f"designation-{self.tag}",
+            )
+        grant_valid = self._id("grant-valid")
+        for grant_id, delegate_id, designation_id in (
+            (grant_valid, self.op_id, designation1),
+            (self._id("grant-legacy-unbound"), self.op_delegate_id, None),
+            (self._id("grant-designation-mismatch"), self.op_org2_id, designation2),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO global_suppression_grants (
+                    id, delegate_operator_id, delegate_identity,
+                    granted_by_operator_id, granted_by_identity, granted_at,
+                    reason, granted_by_designation_id
+                ) VALUES ($1,$2,'owner-delegate',$3,'owner-grantor',$4,$5,$6)
+                """,
+                grant_id, delegate_id, self.op_id, NOW,
+                f"grant-{self.tag}", designation_id,
+            )
+
+        governance_log_id = self._id("governance-log")
+        self.audit_log_ids.append(governance_log_id)
+        await conn.execute(
+            """
+            INSERT INTO governance_audit_log (
+                id, organization_id, action, actor_operator_id, actor_identity,
+                target_type, target_id, target_operator_id, reason, created_at
+            ) VALUES ($1,$2,'suppression.revoked',$3,$4,
+                      'communication_suppression',$5,$6,$7,$8)
+            """,
+            governance_log_id, self.org_id, self.op_id,
+            f"actor-{self.tag}", suppression_revoked,
+            self.missing_op_id, self.secret_tokens[7], NOW,
+        )
+
+        # Deal receipts, expenses, events, handoffs, tasks, collaborators,
+        # agreements, readiness items and marketing cycles.
+        receipt_valid = self._id("receipt-valid")
+        receipt_lead_mismatch = self._id("receipt-lead-mismatch")
+        receipt_void_incomplete = self._id("receipt-void-incomplete")
+        for receipt_id, lead_id, amount, status in (
+            (receipt_valid, lead1, 1987654321, "active"),
+            (receipt_lead_mismatch, lead2, 123456789, "active"),
+            (receipt_void_incomplete, lead1, 555555, "voided"),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_receipts (
+                    id, organization_id, deal_id, lead_id, amount_cents,
+                    received_at, evidence_note, recorded_by_operator_id,
+                    status, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,'audit receipt note',$7,$8,$6,$6)
+                """,
+                receipt_id, self.org_id, deal1, lead_id, amount, NOW,
+                self.op_id, status,
+            )
+        expense_valid = self._id("expense-valid")
+        expense_null_org = self._id("expense-null-org")
+        for expense_id, org_id in (
+            (expense_valid, self.org_id),
+            (expense_null_org, None),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO expense_items (
+                    id, organization_id, name, vendor, amount_cents, cadence,
+                    start_date, notes, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,222222,'monthly',$5,'audit note',$5,$5)
+                """,
+                expense_id, org_id, self.secret_tokens[5],
+                self.secret_tokens[4], NOW,
+            )
+
+        deal_event_valid = self._id("deal-event-valid")
+        deal_event_cross_actor = self._id("deal-event-cross-actor")
+        deal_event_cross_buyer = self._id("deal-event-cross-buyer")
+        for event_id, actor_id, buyer_id in (
+            (deal_event_valid, self.op_id, buyer1),
+            (deal_event_cross_actor, self.op_org2_id, buyer1),
+            (deal_event_cross_buyer, self.op_id, buyer2),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_events (
+                    id, organization_id, deal_id, lead_id, event_type,
+                    actor_operator_id, buyer_id, occurred_at, created_at
+                ) VALUES ($1,$2,$3,$4,'created',$5,$6,$7,$7)
+                """,
+                event_id, self.org_id, deal1, lead1, actor_id, buyer_id, NOW,
+            )
+
+        handoff_event = self._id("handoff-event")
+        await conn.execute(
+            """
+            INSERT INTO deal_handoff_events (
+                id, organization_id, handoff_id, deal_id, lead_id, event_type,
+                actor_operator_id, from_operator_id, to_operator_id, created_at
+            ) VALUES ($1,$2,$3,$4,$5,'created',$6,$6,$7,$8)
+            """,
+            handoff_event, self.org_id, handoff1, deal1, lead1,
+            self.op_id, self.op_org2_id, NOW,
+        )
+        task_event_valid = self._id("task-event-valid")
+        task_event_cross = self._id("task-event-cross")
+        for event_id, task_id in (
+            (task_event_valid, task1),
+            (task_event_cross, task_other),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_task_events (
+                    id, organization_id, task_id, deal_id, event_type,
+                    actor_operator_id, created_at
+                ) VALUES ($1,$2,$3,$4,'created',$5,$6)
+                """,
+                event_id, self.org_id, task_id, deal1, self.op_id, NOW,
+            )
+
+        collaborator_valid = self._id("collaborator-valid")
+        collaborator_cross = self._id("collaborator-cross")
+        for collaborator_id, op_id in (
+            (collaborator_valid, self.op_id),
+            (collaborator_cross, self.op_org2_id),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_collaborators (
+                    id, organization_id, deal_id, lead_id, operator_id,
+                    added_by_operator_id, created_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+                """,
+                collaborator_id, self.org_id, deal1, lead1, op_id,
+                self.op_id, NOW,
+            )
+
+        cycle_other = self._id("marketing-cycle-org2")
+        await conn.execute(
+            """
+            INSERT INTO deal_marketing_cycles (
+                id, organization_id, deal_id, lead_id, cycle_number, status,
+                opened_by_operator_id, opened_at, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,1,'open',$5,$6,$6,$6)
+            """,
+            cycle_other, self.org2_id, deal2, lead2, self.op_org2_id, NOW,
+        )
+        cycle_valid = self._id("marketing-cycle-valid")
+        cycle_inconsistent = self._id("marketing-cycle-inconsistent")
+        for cycle_id, lead_id, cycle_number, status, closed_at in (
+            (cycle_valid, lead1, 1, "open", None),
+            (cycle_inconsistent, lead2, 2, "closed", None),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_marketing_cycles (
+                    id, organization_id, deal_id, lead_id, cycle_number,
+                    status, opened_by_operator_id, opened_at, closed_at,
+                    created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$8,$8)
+                """,
+                cycle_id, self.org_id, deal1, lead_id, cycle_number,
+                status, self.op_id, NOW, closed_at,
+            )
+
+        agreement_valid = self._id("agreement-valid")
+        agreement_cross = self._id("agreement-cross")
+        await conn.execute(
+            """
+            INSERT INTO deal_assignment_agreements (
+                id, organization_id, deal_id, lead_id, source_type, status,
+                created_by_operator_id, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,'generated','draft',$5,$6,$6)
+            """,
+            agreement_valid, self.org_id, deal1, lead1, self.op_id, NOW,
+        )
+        await conn.execute(
+            """
+            INSERT INTO deal_assignment_agreements (
+                id, organization_id, deal_id, lead_id, buyer_id, source_type,
+                status, marketing_cycle_id, created_by_operator_id,
+                created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,'generated','draft',$6,$7,$8,$8)
+            """,
+            agreement_cross, self.org_id, deal1, lead2, buyer2,
+            cycle_other, self.op_id, NOW,
+        )
+
+        readiness_valid = self._id("readiness-valid")
+        readiness_cross = self._id("readiness-cross")
+        for readiness_id, lead_id, key in (
+            (readiness_valid, lead1, "contract"),
+            (readiness_cross, lead2, "title"),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO deal_readiness_items (
+                    id, organization_id, deal_id, lead_id, item_key, label,
+                    status, updated_by_operator_id, created_at, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,'Audit item','incomplete',$6,$7,$7)
+                """,
+                readiness_id, self.org_id, deal1, lead_id, key,
+                self.op_id, NOW,
+            )
+
+        reschedule_cross = self._id("reschedule-cross-operator")
+        reschedule_null_org = self._id("reschedule-null-org")
+        await conn.execute(
+            """
+            INSERT INTO event_reschedule_history (
+                id, organization_id, event_id, previous_event_time,
+                new_event_time, previous_assigned_operator_id,
+                new_assigned_operator_id, rescheduled_by_operator_id,
+                reason, created_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$6,'audit reschedule',$5)
+            """,
+            reschedule_cross, self.org_id, event1, NOW, NOW,
+            self.op_id, self.op_org2_id,
+        )
+        await conn.execute(
+            """
+            INSERT INTO event_reschedule_history (
+                id, organization_id, event_id, previous_event_time,
+                new_event_time, previous_assigned_operator_id,
+                new_assigned_operator_id, rescheduled_by_operator_id,
+                reason, created_at
+            ) VALUES ($1,NULL,$2,$3,$4,$5,$5,$5,'audit null org',$4)
+            """,
+            reschedule_null_org, event1, NOW, NOW, self.op_id,
+        )
+
+        obligation_event = self._id("obligation-event")
+        await conn.execute(
+            """
+            INSERT INTO communication_obligation_events (
+                id, obligation_id, organization_id, event_type,
+                actor_operator_id, previous_assignee_operator_id,
+                new_assignee_operator_id, created_at
+            ) VALUES ($1,$2,$3,'reassigned',$4,$4,$5,$6)
+            """,
+            obligation_event, obligation1, self.org_id,
+            self.op_id, self.op_org2_id, NOW,
+        )
+
+        sms_history_cross = self._id("sms-history-cross")
+        sms_history_valid = self._id("sms-history-valid")
+        for history_id, previous_op, new_op in (
+            (sms_history_cross, self.op_id, self.op_org2_id),
+            (sms_history_valid, self.op_id, self.op_id),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO sms_conversation_assignment_history (
+                    id, conversation_id, previous_operator_id, new_operator_id,
+                    assigned_by_operator_id, assigned_at, assignment_reason
+                ) VALUES ($1,$2,$3,$4,$5,$6,'audit assignment')
+                """,
+                history_id, conversation1, previous_op, new_op,
+                self.op_id, NOW,
+            )
+
+    async def mutate_material_records(self) -> None:
+        conn = self.conn
+        await conn.execute(
+            "UPDATE report_subscriptions SET enabled = 0 WHERE id = $1",
+            self.ids["report-valid"],
+        )
+        await conn.execute(
+            "UPDATE communication_suppressions SET reason = $1 WHERE id = $2",
+            "changed audit reason",
+            self.ids["suppression-active"],
+        )
+        await conn.execute(
+            "UPDATE communication_consents SET source = $1 WHERE id = $2",
+            "changed-audit-source",
+            self.ids["consent-valid"],
+        )
+        await conn.execute(
+            "UPDATE system_owner_designations SET reason = $1 WHERE id = $2",
+            "changed designation reason",
+            self.ids["designation-owner1"],
+        )
+        await conn.execute(
+            "UPDATE global_suppression_grants SET reason = $1 WHERE id = $2",
+            "changed grant reason",
+            self.ids["grant-valid"],
+        )
+        audit_log_id = self._id("governance-log-second")
+        self.audit_log_ids.append(audit_log_id)
+        await conn.execute(
+            """
+            INSERT INTO governance_audit_log (
+                id, organization_id, action, actor_operator_id, actor_identity,
+                target_type, target_id, reason, created_at
+            ) VALUES ($1,$2,'suppression.revoked',$3,$4,
+                      'communication_suppression',$5,$6,$7)
+            """,
+            audit_log_id, self.org_id, self.op_id, f"actor-{self.tag}",
+            self.ids["suppression-active"], self.secret_tokens[7], NOW,
+        )
+        await conn.execute(
+            "UPDATE deal_receipts SET evidence_note = $1 WHERE id = $2",
+            "changed receipt evidence",
+            self.ids["receipt-valid"],
+        )
+        await conn.execute(
+            "UPDATE expense_items SET notes = $1 WHERE id = $2",
+            "changed expense note",
+            self.ids["expense-valid"],
+        )
+        await conn.execute(
+            "UPDATE deal_events SET notes = $1 WHERE id = $2",
+            "changed deal event note",
+            self.ids["deal-event-valid"],
+        )
+        await conn.execute(
+            "UPDATE deal_handoff_events SET reason = $1 WHERE id = $2",
+            "changed handoff event reason",
+            self.ids["handoff-event"],
+        )
+        await conn.execute(
+            "UPDATE deal_task_events SET reason = $1 WHERE id = $2",
+            "changed task event reason",
+            self.ids["task-event-valid"],
+        )
+        await conn.execute(
+            "UPDATE deal_collaborators SET removal_reason = $1 WHERE id = $2",
+            "changed collaborator note",
+            self.ids["collaborator-valid"],
+        )
+        await conn.execute(
+            "UPDATE deal_assignment_agreements SET provider_status = $1 WHERE id = $2",
+            "changed-provider-status",
+            self.ids["agreement-valid"],
+        )
+        await conn.execute(
+            "UPDATE deal_readiness_items SET notes = $1 WHERE id = $2",
+            "changed readiness note",
+            self.ids["readiness-valid"],
+        )
+        await conn.execute(
+            "UPDATE deal_marketing_cycles SET close_reason = $1 WHERE id = $2",
+            "changed close reason",
+            self.ids["marketing-cycle-valid"],
+        )
+        await conn.execute(
+            "UPDATE event_reschedule_history SET reason = $1 WHERE id = $2",
+            "changed reschedule reason",
+            self.ids["reschedule-cross-operator"],
+        )
+        await conn.execute(
+            "UPDATE communication_obligation_events SET reason = $1 WHERE id = $2",
+            "changed obligation event reason",
+            self.ids["obligation-event"],
+        )
+        await conn.execute(
+            "UPDATE sms_conversation_assignment_history SET assignment_reason = $1 "
+            "WHERE id = $2",
+            "changed sms assignment reason",
+            self.ids["sms-history-cross"],
+        )
+
+    async def cleanup(self) -> None:
+        conn = self.conn
+        orgs = [self.org_id, self.org2_id]
+        ops = [self.op_id, self.op_org2_id, self.op_delegate_id]
+        pattern = f"%{self.tag}%"
+        if self.audit_log_ids:
+            await conn.execute(
+                "ALTER TABLE governance_audit_log DISABLE TRIGGER "
+                "trg_governance_audit_log_append_only"
+            )
+            try:
+                await conn.execute(
+                    "DELETE FROM governance_audit_log WHERE id = ANY($1::TEXT[])",
+                    sorted(self.audit_log_ids),
+                )
+            finally:
+                await conn.execute(
+                    "ALTER TABLE governance_audit_log ENABLE TRIGGER "
+                    "trg_governance_audit_log_append_only"
+                )
+        for table in (
+            "communication_obligation_events",
+            "communication_obligations",
+            "deal_assignment_agreements",
+            "deal_handoff_events",
+            "deal_task_events",
+            "deal_collaborators",
+            "deal_readiness_items",
+            "deal_receipts",
+            "deal_events",
+            "deal_marketing_cycles",
+            "deal_handoffs",
+            "deal_tasks",
+            "deals",
+            "report_subscriptions",
+            "expense_items",
+            "communication_suppressions",
+            "communication_consents",
+        ):
+            await conn.execute(
+                f'DELETE FROM "{table}" WHERE organization_id = ANY($1::TEXT[]) '
+                "OR id LIKE $2",
+                orgs,
+                pattern,
+            )
+        await conn.execute(
+            "DELETE FROM communication_suppressions WHERE id LIKE $1",
+            pattern,
+        )
+        await conn.execute(
+            "DELETE FROM sms_conversation_assignment_history WHERE id LIKE $1 "
+            "OR conversation_id IN (SELECT id FROM sms_conversations "
+            "WHERE organization_id = ANY($2::TEXT[]) OR id LIKE $1)",
+            pattern,
+            orgs,
+        )
+        await conn.execute(
+            "DELETE FROM sms_conversations WHERE organization_id = ANY($1::TEXT[]) "
+            "OR id LIKE $2",
+            orgs,
+            pattern,
+        )
+        await conn.execute(
+            "DELETE FROM event_reschedule_history WHERE id LIKE $1 "
+            "OR event_id IN (SELECT id FROM events "
+            "WHERE organization_id = ANY($2::TEXT[]) OR id LIKE $1)",
+            pattern,
+            orgs,
+        )
+        await conn.execute(
+            "DELETE FROM events WHERE organization_id = ANY($1::TEXT[]) OR id LIKE $2",
+            orgs,
+            pattern,
+        )
+        await conn.execute(
+            "DELETE FROM global_suppression_grants WHERE id LIKE $1 "
+            "OR delegate_operator_id = ANY($2::TEXT[]) "
+            "OR granted_by_operator_id = ANY($2::TEXT[])",
+            pattern,
+            ops,
+        )
+        await conn.execute(
+            "DELETE FROM system_owner_designations WHERE id LIKE $1 "
+            "OR operator_id = ANY($2::TEXT[])",
+            pattern,
+            ops,
+        )
+        for table in ("buyers", "leads", "agents"):
+            await conn.execute(
+                f'DELETE FROM "{table}" WHERE organization_id = ANY($1::TEXT[]) '
+                "OR id LIKE $2",
+                orgs,
+                pattern,
+            )
+        await conn.execute(
+            "DELETE FROM operators WHERE organization_id = ANY($1::TEXT[]) "
+            "OR id LIKE $2 OR username LIKE $2",
+            orgs,
+            pattern,
+        )
+        await conn.execute(
+            "DELETE FROM organizations WHERE id = ANY($1::TEXT[]) OR id LIKE $2",
+            orgs,
+            pattern,
+        )
+
+
+def test_extended_audit_coverage_redaction_and_determinism():
+    async def run():
+        conn = await _connect()
+        tag = uuid.uuid4().hex[:8]
+        fixture = _AuditReadinessFixture(conn, tag)
+        try:
+            await fixture.setup()
+            before = await compute_database_fingerprint(conn)
+            manifest = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            manifest_repeat = await build_reconciliation_manifest(
+                conn, mode="audit", target_metadata=TARGET
+            )
+            after = await compute_database_fingerprint(conn)
+            assert after["combined_sha256"] == before["combined_sha256"]
+            assert manifest["manifest_checksum"] == manifest_repeat["manifest_checksum"]
+            assert manifest["manifest_checksum"] == _checksum(manifest)
+            assert manifest["schema_version"] == 2
+
+            fingerprint_tables = before["tables"]
+            for table in _AuditReadinessFixture.EXTENDED_FINGERPRINT_TABLES:
+                assert table in fingerprint_tables
+            extended = manifest["extended_coverage"]
+            assert extended["historical_actor_semantics"] == {
+                "recording_actors_are_not_responsible_owners": True,
+                "historical_assignment_references_are_not_current_responsibility": True,
+                "automatic_attribution_or_history_rewrite_proposed": False,
+            }
+            assert extended["report_subscriptions"]["total_rows"] >= 4
+            assert extended["report_subscriptions"]["invalid_payload_rows"] >= 1
+            assert extended["report_subscriptions"]["incompatible_schedule_rows"] >= 1
+            assert extended["report_subscriptions"]["duplicate_active_global_report_types"]
+            assert extended["organization_daily_briefing_legacy"][
+                "organizations_with_legacy_recipients"
+            ] >= 1
+            assert extended["organization_daily_briefing_legacy"][
+                "approved_in_scope_without_active_subscription"
+            ] >= 1
+
+            suppressions = extended["communication_governance"]["suppressions"]
+            assert suppressions["revocation_history"][
+                "legacy_revoked_without_operator_evidence_rows"
+            ] >= 1
+            assert suppressions["protected_provenance"]["protected_consent"]["active"] >= 1
+            assert suppressions["address_key_redacted"] is True
+            consents = extended["communication_governance"]["consents"]
+            assert consents["revoked_rows"] >= 1
+            assert consents["address_key_redacted"] is True
+            governance = extended["communication_governance"]["governance"]
+            assert governance["global_suppression_grants"][
+                "legacy_unbound_designation_rows"
+            ] >= 1
+            assert governance["governance_audit_log"]["action_counts"][
+                "suppression.revoked"
+            ] >= 1
+
+            deal_records = extended["deal_records"]
+            assert deal_records["deal_receipts"]["voided_missing_evidence_rows"] >= 1
+            assert deal_records["expense_items"]["null_organization_rows"] >= 1
+            assert deal_records["deal_assignment_agreements"][
+                "payloads_provider_responses_redacted"
+            ] is True
+            assert deal_records["deal_receipts"]["financial_values_redacted"] is True
+            assert extended["event_reschedule_history"]["null_organization_rows"] >= 1
+            assert extended["communication_obligation_events"]["event_type_counts"][
+                "reassigned"
+            ] >= 1
+            assert extended["sms_conversation_assignment_history"]["total_rows"] >= 2
+
+            _, ambiguities = _index_manifest(manifest)
+            proposals = manifest["proposals"]
+
+            def rows(record_type: str, key: str) -> list[dict]:
+                return ambiguities.get((record_type, fixture.ids[key]), [])
+
+            def issue_codes(record_type: str, key: str) -> set[str]:
+                return {item["issue_code"] for item in rows(record_type, key)}
+
+            def reasons(record_type: str, key: str) -> set[str]:
+                return {
+                    reason
+                    for item in rows(record_type, key)
+                    for reason in item["reasons"]
+                }
+
+            assert rows("report_subscription", "report-valid") == []
+            assert "invalid_report_subscription_recipients" in issue_codes(
+                "report_subscription", "report-invalid"
+            )
+            assert "incompatible_report_subscription_schedule" in issue_codes(
+                "report_subscription", "report-invalid"
+            )
+            for key in ("report-global-1", "report-global-2"):
+                assert "duplicate_active_global_report_subscription" in issue_codes(
+                    "report_subscription", key
+                )
+            assert "legacy_daily_briefing_recipients_without_active_subscription" in {
+                item["issue_code"]
+                for item in ambiguities.get(("organization", fixture.org2_id), [])
+            }
+
+            assert rows("communication_suppression", "suppression-active") == []
+            assert "cross_organization_inconsistency" in issue_codes(
+                "communication_suppression", "suppression-revoked"
+            )
+            assert any(
+                "historical_revocation_actor:revoked_by_operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons(
+                    "communication_suppression", "suppression-revoked"
+                )
+            )
+            assert rows("communication_suppression", "suppression-legacy-revoked") == []
+            assert "orphaned_record_reference" in issue_codes(
+                "communication_suppression", "suppression-global-missing-source"
+            )
+            assert rows("communication_consent", "consent-valid") == []
+            assert "inconsistent_consent_revocation_state" in issue_codes(
+                "communication_consent", "consent-inconsistent"
+            )
+            assert "cross_organization_inconsistency" in issue_codes(
+                "communication_consent", "consent-cross-entity"
+            )
+            assert "orphaned_record_reference" in {
+                item["issue_code"]
+                for item in ambiguities.get(
+                    ("governance_audit_log", fixture.ids["governance-log"]), []
+                )
+            }
+            assert "governance_grant_designation_inconsistency" in {
+                item["issue_code"]
+                for item in ambiguities.get(
+                    ("global_suppression_grant", fixture.ids["grant-designation-mismatch"]),
+                    [],
+                )
+            }
+            assert "governance_grant_designation_inconsistency" not in {
+                item["issue_code"]
+                for item in ambiguities.get(
+                    ("global_suppression_grant", fixture.ids["grant-valid"]), []
+                )
+            }
+
+            assert rows("deal_receipt", "receipt-valid") == []
+            assert "cross_organization_inconsistency" in issue_codes(
+                "deal_receipt", "receipt-lead-mismatch"
+            )
+            assert "financial_integrity_inconsistency" in issue_codes(
+                "deal_receipt", "receipt-lead-mismatch"
+            )
+            assert "financial_integrity_inconsistency" in issue_codes(
+                "deal_receipt", "receipt-void-incomplete"
+            )
+            assert rows("expense_item", "expense-valid") == []
+            assert "unexplained_null_organization" in issue_codes(
+                "expense_item", "expense-null-org"
+            )
+            assert rows("deal_event", "deal-event-valid") == []
+            assert "cross_organization_inconsistency" in issue_codes(
+                "deal_event", "deal-event-cross-actor"
+            )
+            assert any(
+                "historical_recording_actor:actor_operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons("deal_event", "deal-event-cross-actor")
+            )
+            assert "cross_organization_inconsistency" in issue_codes(
+                "deal_event", "deal-event-cross-buyer"
+            )
+            assert "cross_organization_inconsistency" in issue_codes(
+                "deal_handoff_event", "handoff-event"
+            )
+            assert any(
+                "historical_assignment_reference:to_operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons("deal_handoff_event", "handoff-event")
+            )
+            assert rows("deal_task_event", "task-event-valid") == []
+            assert "cross_organization_inconsistency" in issue_codes(
+                "deal_task_event", "task-event-cross"
+            )
+            assert "inconsistent_record_reference" in issue_codes(
+                "deal_task_event", "task-event-cross"
+            )
+            assert rows("deal_collaborator", "collaborator-valid") == []
+            assert "cross_organization_inconsistency" in issue_codes(
+                "deal_collaborator", "collaborator-cross"
+            )
+            assert any(
+                "collaboration_participant:operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons("deal_collaborator", "collaborator-cross")
+            )
+            assert rows("deal_assignment_agreement", "agreement-valid") == []
+            assert {
+                "cross_organization_inconsistency",
+                "inconsistent_record_reference",
+            }.issubset(issue_codes("deal_assignment_agreement", "agreement-cross"))
+            assert rows("deal_readiness_item", "readiness-valid") == []
+            assert {
+                "cross_organization_inconsistency",
+                "inconsistent_record_reference",
+            }.issubset(issue_codes("deal_readiness_item", "readiness-cross"))
+            assert rows("deal_marketing_cycle", "marketing-cycle-valid") == []
+            assert {
+                "cross_organization_inconsistency",
+                "inconsistent_record_reference",
+                "lifecycle_state_inconsistency",
+            }.issubset(issue_codes("deal_marketing_cycle", "marketing-cycle-inconsistent"))
+            assert "cross_organization_inconsistency" in issue_codes(
+                "event_reschedule_history", "reschedule-cross-operator"
+            )
+            assert any(
+                "historical_assignment_reference:new_assigned_operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons(
+                    "event_reschedule_history", "reschedule-cross-operator"
+                )
+            )
+            assert "ambiguous_null_organization" in issue_codes(
+                "event_reschedule_history", "reschedule-null-org"
+            )
+            assert "cross_organization_inconsistency" in issue_codes(
+                "communication_obligation_event", "obligation-event"
+            )
+            assert any(
+                "historical_assignment_reference:new_assignee_operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons(
+                    "communication_obligation_event", "obligation-event"
+                )
+            )
+            assert rows("sms_conversation_assignment_history", "sms-history-valid") == []
+            assert "cross_organization_inconsistency" in issue_codes(
+                "sms_conversation_assignment_history", "sms-history-cross"
+            )
+            assert any(
+                "historical_assignment_reference:new_operator_id_"
+                "belongs_to_other_organization" == reason
+                for reason in reasons(
+                    "sms_conversation_assignment_history", "sms-history-cross"
+                )
+            )
+
+            # Historical actors are not converted into current responsibility
+            # proposals for any new domain record.
+            new_record_ids = set(fixture.ids.values()) | {fixture.org_id, fixture.org2_id}
+            assert not any(
+                proposal["record_id"] in new_record_ids for proposal in proposals
+            )
+            assert not any(
+                proposal["record_id"] in new_record_ids
+                and proposal.get("field") in {
+                    "assigned_representative_id",
+                    "option_owner_operator_id",
+                    "assigned_operator_id",
+                }
+                for proposal in proposals
+            )
+
+            serialized = _canonical(manifest)
+            for token in fixture.secret_tokens:
+                assert token not in serialized, f"manifest leaked secret token {token!r}"
+            assert "audit receipt note" not in serialized
+            assert '"address_key"' not in serialized
+            assert '"recipients_json"' not in serialized
+        finally:
+            await fixture.cleanup()
+            await conn.close()
+
+    _run(run())
+
+
+def test_extended_fingerprint_detects_material_changes():
+    async def run():
+        conn = await _connect()
+        tag = uuid.uuid4().hex[:8]
+        fixture = _AuditReadinessFixture(conn, tag)
+        try:
+            await fixture.setup()
+            before = await compute_database_fingerprint(conn)
+            await fixture.mutate_material_records()
+            after = await compute_database_fingerprint(conn)
+            assert after["combined_sha256"] != before["combined_sha256"]
+            for table in _AuditReadinessFixture.EXTENDED_FINGERPRINT_TABLES:
+                before_entry = before["tables"][table]
+                after_entry = after["tables"][table]
+                assert (
+                    after_entry["content_digest"] != before_entry["content_digest"]
+                ), f"material change did not alter fingerprint for {table}"
+            # An unrelated table remains unchanged.
+            assert (
+                after["tables"]["organizations"]["content_digest"]
+                == before["tables"]["organizations"]["content_digest"]
+            )
+        finally:
+            await fixture.cleanup()
+            await conn.close()
+
+    _run(run())
